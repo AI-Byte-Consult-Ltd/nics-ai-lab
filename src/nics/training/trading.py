@@ -17,8 +17,10 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
+from nics.market import candle_trades
 from nics.market import data as market
 from nics.market import methods as methodologies
+from nics.market import mirror
 from nics.market import trend_context
 from nics.models.trading.model import NicsTradingConfig, NicsTradingModel
 
@@ -77,6 +79,7 @@ def build_samples(cfg, snapshot: Path, use_public: bool, label_setups: bool = Tr
         sys.exit(f"No candles in {snapshot} for intervals {list(ivcfg)}.")
     market.use_trend_context(bool((cfg.get("trend_context") or {}).get("enabled", False)))  # no-op if a model locked it
     market.use_add_ons(bool((cfg.get("add_ons") or {}).get("enabled", False)))  # same rule
+    market.use_candle_trades(bool((cfg.get("candle_trades") or {}).get("enabled", False)))  # same rule
     if market.trend_context_on():
         # daily candles for the context even when this run trains on other timeframes only
         extra = [] if "1day" in ivcfg else market.load_series(snapshot, use_public=use_public, intervals=["1day"])
@@ -165,12 +168,42 @@ def build_samples(cfg, snapshot: Path, use_public: bool, label_setups: bool = Tr
     return series, H, S, {"skipped": skipped, "tracker_agreement": agree, "inventory": inventory}
 
 
-def make_splits(H, S, fractions):
-    """Boundaries come from OUR broker data; public history before them is training data."""
+def build_candles(cfg, series) -> dict:
+    """Candle trades (both sides on every sampled candle) for the series of build_samples.
+    Empty when the candle-trade schema is off (config, or the manifest of a loaded model)."""
+    if not market.candle_trades_on():
+        return candle_trades.empty()
+    cc = candle_trades.settings(cfg)
+    first_ok = cfg.data.window - 1 + market.WARMUP
+    return candle_trades.generate(series, cc, first_ok, cfg.data.window, seed=int(cfg.get("seed", 0)))
+
+
+def candle_splits(C, q1, q2, test_until=None):
+    """(train, val, test) masks for candle trades: same time rule as everything else. Public
+    history only teaches. Train and val masks are for the take/stop head (resolved trades);
+    the *_all masks also hold time exits, for the trading simulation."""
+    if len(C["y"]) == 0:
+        z = np.zeros(0, bool)
+        return {"train": z, "val": z, "test": z, "val_all": z, "test_all": z}
+    tr, va, te = market.apply_split(C["t0"], C["t1"], q1, q2)
+    if test_until is not None:
+        te = te & (C["t0"] < test_until)
+    own, res = ~C["public"].astype(bool), C["y"] >= 0
+    return {"train": tr & res, "val": va & own & res, "test": te & own & res,
+            "val_all": va & own, "test_all": te & own}
+
+
+def make_splits(H, S, fractions, bounds=None, test_until=None):
+    """Boundaries come from OUR broker data; public history before them is training data.
+    bounds=(q1, q2) sets them by hand and test_until ends the test period (walk-forward)."""
     own = ~H["public"].astype(bool)
-    q1, q2 = market.split_bounds(H["t0"][own] if own.any() else H["t0"], tuple(fractions))
+    q1, q2 = bounds or market.split_bounds(H["t0"][own] if own.any() else H["t0"], tuple(fractions))
     h = market.apply_split(H["t0"], H["t1"], q1, q2)
     s = market.apply_split(S["t0"], S["t1"], q1, q2) if len(S["y"]) else (np.zeros(0, bool),) * 3
+    if test_until is not None:
+        h = (h[0], h[1], h[2] & (H["t0"] < test_until))
+        if len(S["y"]):
+            s = (s[0], s[1], s[2] & (S["t0"] < test_until))
     if len(S["y"]) and "public" in S:  # public-history setups only teach; val/test = our own setups
         pub = S["public"].astype(bool)
         s = (s[0], s[1] & ~pub, s[2] & ~pub)
@@ -212,16 +245,89 @@ def eval_horizon(model, win, H, mask, bs=512):
 
 
 @torch.no_grad()
-def predict_signal(model, win, S, mask, bs=512):
-    sid, end, f = S["sid"][mask], S["end"][mask], S["f"][mask]
+def predict_rows(model, win, sid, end, feats, symmetric=False, bs=512):
+    """P(take before stop) for setups given as (series, last bar, signal features); `feats` is
+    a matrix or a function chunk -> matrix. symmetric=True also scores every setup on the
+    mirrored chart (as the opposite side) and averages the two logits, so a long here and a
+    short on the mirrored chart always get the same score (nics.market.mirror)."""
     model.eval()
     out = []
     for k in range(0, len(sid), bs):
-        logit, _ = model.forward_signal(torch.from_numpy(win(sid[k:k + bs], end[k:k + bs])),
-                                        torch.from_numpy(f[k:k + bs]))
+        x = win(sid[k:k + bs], end[k:k + bs])
+        f = feats(slice(k, k + bs)) if callable(feats) else feats[k:k + bs]
+        logit, _ = model.forward_signal(torch.from_numpy(x), torch.from_numpy(f))
+        if symmetric:
+            l2, _ = model.forward_signal(torch.from_numpy(mirror.mirror_windows(x)),
+                                         torch.from_numpy(mirror.mirror_setup_features(f)))
+            logit = (logit + l2) / 2
         out.append(torch.sigmoid(logit).numpy())
     model.train()
     return np.concatenate(out) if out else np.array([])
+
+
+def predict_signal(model, win, S, mask, bs=512, symmetric=False):
+    return predict_rows(model, win, S["sid"][mask], S["end"][mask], S["f"][mask], symmetric=symmetric, bs=bs)
+
+
+def predict_candles(model, win, C, rows, symmetric=True, bs=512):
+    """rows: index array into the candle trades."""
+    sid, end = C["sid"][rows].astype(np.int64), C["end"][rows].astype(np.int64)
+    return predict_rows(model, win, sid, end, lambda sl: candle_trades.features(C, rows[sl]),
+                        symmetric=symmetric, bs=bs)
+
+
+def candle_metrics(model, win, C, cs, series, cfg, q1, q2, test_until=None, rng=None) -> dict:
+    """The candle-trade head on validation and test: how well it separates takes from stops,
+    and the model as its own trader (simulation on the decision timeframe, both sides, real
+    results after the spread), in total and by the market direction of each week, with the
+    release gate. The threshold is chosen on validation and applied once to test."""
+    cc = candle_trades.settings(cfg)
+    sym = bool(cc["symmetric_scoring"])
+    rng = rng or np.random.default_rng(int(cfg.get("seed", 0)))
+    cap = int(cfg.training.get("eval_max_samples", 20000))
+    out = {"note": "Measured on past data. Not a forecast and not a guarantee of future results.",
+           "symmetric_scoring": sym,
+           "trades": {"all": int(len(C["y"])), "long": int((C["dir"] > 0).sum()), "short": int((C["dir"] < 0).sum()),
+                      "time_exits": int((C["y"] < 0).sum()), "wide_stop": int(C["wide"].astype(bool).sum()),
+                      "train": int(cs["train"].sum()), "val": int(cs["val"].sum()), "test": int(cs["test"].sum())}}
+    for name in ("val", "test"):
+        rows = np.flatnonzero(cs[name])
+        if len(rows) > cap:
+            rows = np.sort(rng.choice(rows, cap, replace=False))
+        if len(rows) == 0:
+            out[name] = {"n": 0}
+            continue
+        p, y, d = predict_candles(model, win, C, rows, sym), C["y"][rows].astype(np.int64), C["dir"][rows]
+        m = signal_metrics(y, p)
+        m["long"] = signal_metrics(y[d > 0], p[d > 0])
+        m["short"] = signal_metrics(y[d < 0], p[d < 0])
+        if name == "test":
+            ivs = C["iv"][rows]
+            m["by_timeframe"] = {market.INTERVALS[int(i)]: signal_metrics(y[ivs == i], p[ivs == i])
+                                 for i in np.unique(ivs)}
+        out[name] = m
+    div = market.INTERVALS.index(cc["decision_interval"])
+    rv = np.flatnonzero(cs["val_all"] & (C["iv"] == div))
+    rt = np.flatnonzero(cs["test_all"] & (C["iv"] == div))
+    if len(rv) == 0 or len(rt) == 0:
+        out["trader"] = {"note": f"No {cc['decision_interval']} candle trades in validation or test yet."}
+        out["gate"] = {"passed": False, "checks": [], "failed": ["no_decision_candles"]}
+        return out
+    pv, pt = predict_candles(model, win, C, rv, sym), predict_candles(model, win, C, rt, sym)
+    thr, table = candle_trades.choose_threshold(C, rv, pv, int(cc["gate"]["min_val_trades"]))
+    t_end = float(test_until) if test_until is not None else float(C["t1"][rt].max()) + 1
+    reg_v = candle_trades.week_regimes(series, q1, q2, cc["decision_interval"], float(cc["regime_move"]))
+    reg_t = candle_trades.week_regimes(series, q2, t_end, cc["decision_interval"], float(cc["regime_move"]))
+    sim_t = candle_trades.simulate(C, rt, pt, thr)
+    out["trader"] = {
+        "decision_interval": cc["decision_interval"], "threshold_expected_R_from_val": thr,
+        "val_thresholds": table,
+        "val": candle_trades.report(candle_trades.simulate(C, rv, pv, thr), reg_v),
+        "test": candle_trades.report(sim_t, reg_t),
+        "test_from": iso(q2), "test_until": iso(t_end),
+    }
+    out["gate"] = candle_trades.gate(out["trader"]["test"], cc["gate"])
+    return out
 
 
 def signal_metrics(y, p):
@@ -290,6 +396,7 @@ def lock_schema_from(manifest: dict) -> None:
     feats = manifest.get("bar_features") or []
     market.use_trend_context(all(f in feats for f in trend_context.TREND_FEATURES), lock=True)
     market.use_add_ons(f"kind_{market.ADDON_KIND}" in (manifest.get("signal_features") or []), lock=True)
+    market.use_candle_trades(f"kind_{market.CANDLE_KIND}" in (manifest.get("signal_features") or []), lock=True)
 
 
 def schema_matches(manifest: dict) -> bool:
