@@ -119,6 +119,8 @@ def main() -> None:
     ap.add_argument("--skip-fetch", action="store_true")
     ap.add_argument("--mt5-label", default=None, help="label of the MT5 account open in the terminal")
     ap.add_argument("--from-scratch", action="store_true", help="also train a model from random weights now")
+    ap.add_argument("--candles", action="store_true",
+                    help="also train the every-candle trader model now (otherwise: first night and scratch nights)")
     args = ap.parse_args()
     cfg = load_config(args.config)
     sl = cfg.get("self_learning") or {}
@@ -302,6 +304,34 @@ def main() -> None:
             log(f"champion kept (val {champ_score}); best challenger {best and best['val_score']}")
         report["promoted"] = bool(promote)
         report["champion_now"] = json.loads(champ_json.read_text())["experiment_id"] if champ_json.exists() else None
+
+        # 4b. the model as its own trader (candle_trades.py, 28.11.2026): one extra fresh model that
+        # learns on every candle (long and short, same stop and take), on mirrored charts and on
+        # the scanner trades with their outcomes. It never competes for the champion above: it is
+        # kept apart as "trader", and only if it passes the gate on the test period. A failure
+        # here never fails the cycle.
+        ctc = cfg.get("candle_trades") or {}
+        candle_file = base / "shadow" / "candle_trader_last.json"
+        if ctc.get("trial") and (need_scratch or args.candles or not candle_file.exists()):
+            try:
+                cmd = [py, "scripts/candle_trader.py", "train", "--config", args.config, "--snapshot", str(snap),
+                       "--experiment-id", f"self-{stamp}-candles"]
+                log(f"$ {' '.join(cmd)}")
+                done = subprocess.run(cmd, capture_output=True, text=True, env=os.environ, cwd=ROOT,
+                                      timeout=float(ctc.get("night_timeout_hours", 3)) * 3600)
+                if done.returncode != 0:
+                    raise RuntimeError((done.stdout + done.stderr)[-1500:])
+                last = json.loads(candle_file.read_text(encoding="utf-8"))
+                test = (last.get("trader") or {}).get("test") or {}
+                report["candle_trader"] = {
+                    "experiment_id": last.get("experiment_id"), "gate_passed": last["gate"]["passed"],
+                    "gate_failed": last["gate"]["failed"], "kept_as_trader": last.get("kept_as_trader"),
+                    "test_trades": test.get("trades"), "test_mean_R": test.get("mean_R"),
+                    "test_long_share": test.get("long_share"),
+                    "test_candle_auc": (last.get("head") or {}).get("test", {}).get("auc")}
+                log(f"candle trader: gate {'PASSED' if last['gate']['passed'] else 'not passed ' + str(last['gate']['failed'])}")
+            except Exception as e:  # noqa: BLE001 - a trial must never break the nightly cycle
+                log(f"candle trader skipped: {str(e)[-1500:]}")
 
         # 5. housekeeping: old snapshots, resume checkpoints of experiments that were not promoted
         keep = int(sl.get("keep_snapshots", 3))

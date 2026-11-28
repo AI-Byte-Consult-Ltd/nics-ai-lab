@@ -14,6 +14,29 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.25.0] - 2026-11-28
+
+### Added
+- NICS Trading learns on every candle, not only on the moments the scanner picked
+  (`docs/candle_trades_2026-11-28.md`). On every sampled candle of every timeframe: a long and
+  a short with the same stop and take (ATR stops and the wide-stop rule of 27.11), labelled from
+  later candles, always as many longs as shorts (`src/nics/market/candle_trades.py`).
+- Mirrored charts in training and exactly symmetric long / short scores in scoring
+  (`src/nics/market/mirror.py`, `trading.predict_rows(symmetric=True)`).
+- The model as its own trader: `scripts/candle_trader.py train | walkforward`, simulation with a
+  spread-aware threshold chosen on validation, results by up / down weeks, and a release gate
+  that a one-sided model cannot pass. A passing model is kept apart as `trader/`; the champion
+  for scanner signals is not replaced. Windows: `candle_train.bat`, `candle_walkforward.bat`.
+- `train_trading.py --candle-trades on|off`, `--val-from / --test-from / --test-until` for
+  walk-forward splits. `self_learn.py` trains the trader model on the first night and on
+  scratch nights (`--candles` forces it); a failure there never fails the cycle.
+
+### Notes
+- Trial, off by default: with `candle_trades.enabled: false` training, the champion, shadow
+  scoring and opinions behave as in 0.24.0. Shadow only: nothing is sent to users, the scanner,
+  any account or any EA.
+- Not measured on real data yet: tests run on synthetic random walks only.
+
 ## [0.24.0] - 2026-11-27
 
 ### Added

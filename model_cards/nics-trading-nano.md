@@ -27,6 +27,14 @@ and be compared on real outcomes before it influences anything.
 | Pretrained weights | **None** |
 | Hardware | CPU, Alexander's laptop; weights stay on the laptop |
 
+## Every-candle trader (0.25.0, trial)
+
+A second model of the same architecture, kept apart as `trader/`: besides everything above it
+learns a long and a short with the same stop and take on every sampled candle of every
+timeframe, on mirrored charts, and its long / short scores are exactly symmetric. It is judged
+as its own trader on fresh weeks and kept only if it passes a gate a one-sided model cannot
+pass. **Not measured on real data yet.** Shadow only. `docs/candle_trades_2026-11-28.md`.
+
 ## Self-learning
 
 `scripts/self_learn.py` runs nightly on the laptop: fresh data, champion

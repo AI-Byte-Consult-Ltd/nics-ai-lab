@@ -56,6 +56,11 @@ def main() -> None:
         subprocess.run(cmd, check=True)
         first = json.loads((exp / "self_learn_last.json").read_text())
         assert first["promoted"] and first["champion_now"], first
+        # the every-candle trader trial ran, was judged by its gate and did not touch the champion
+        ct = first["candle_trader"]
+        assert ct["experiment_id"].endswith("-candles") and isinstance(ct["gate_passed"], bool), ct
+        assert not first["champion_now"].endswith("-candles"), first
+        assert ct["kept_as_trader"] == (exp / "trader" / "model.safetensors").exists()
         # a shadow prediction made "before" the outcomes, to exercise the forward report
         ids = [r["id"] for r in csv.DictReader(open(snap / "signals.csv"))][:50]
         (exp / "shadow").mkdir(exist_ok=True)

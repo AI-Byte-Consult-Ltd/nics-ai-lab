@@ -43,6 +43,38 @@ add_ons:                 # add-to-winner setups (methods.add_on_winners; discipl
   trial: true            # self_learn trains one extra model WITH them (first night, then on scratch nights);
                          # they only teach (never in validation/test), so the comparison with the champion is fair
 
+candle_trades:           # learn on EVERY candle (src/nics/market/candle_trades.py, 28.11.2026)
+  enabled: false         # on every sampled candle: a long AND a short, same stop and same take, outcome from later candles
+  trial: true            # self_learn trains one extra fresh model WITH them (first night, then on scratch nights).
+                         # It never replaces the scanner-signal champion: it is kept apart as "trader" and only
+                         # when it passes the gate below. Shadow only, nothing is sent anywhere.
+  intervals: {1min: 30, 5min: 6, 15min: 2, 1h: 1, 4h: 1, 1day: 1, 1week: 1}  # one candle in N, per timeframe
+  max_bars: 192          # still open after this many candles = time exit (does not teach take/stop; the simulation closes it at market)
+  stop_atr: [1.0, 1.5, 2.5]      # stop distance in ATR of the timeframe
+  reward_risk: [1.0, 2.0, 3.0]   # take = this many stop distances
+  wide:                  # wide-stop rule of 27.11.2026: beyond the level + part of the average daily range
+    share: 0.34          # about a third of the candles use it (15min and up)
+    level_bars: 20
+    daily_range: [0.3, 0.4, 0.5]
+    from_interval: 15min
+    max_daily_ranges: 1.5
+  on_public: true        # public history too (training only)
+  public_stride: 3       # ...one candle in 3 there (long history, keeps laptop memory in check)
+  mirror: true           # training: every sample as it is or upside down, 50/50 (src/nics/market/mirror.py)
+  symmetric_scoring: true  # scoring: long here = short on the mirrored chart, always the same score
+  loss_weight: 1.0
+  night_timeout_hours: 3 # nightly cycle: stop this trial after 3 hours, the rest of the night goes on
+  decision_interval: 15min # the simulated trader decides on these candles
+  regime_move: 1.0       # a week is "up"/"down" when the instrument moved more than this many average daily ranges
+  gate:                  # release gate, on the test period only (threshold on expected R is fixed on validation)
+    min_trades: 100
+    min_val_trades: 30
+    long_share: [0.3, 0.7]     # both sides must be traded
+    min_regime_weeks: 5        # the test period must hold at least this many up and this many down instrument-weeks
+    min_long_share_gap: 0.05   # in up weeks the long must be preferred more often than in down weeks
+    min_mean_r: 0.0            # average R after the spread
+    min_regime_r: -0.05        # and not losing in up weeks nor in down weeks
+
 self_learning:           # scripts/self_learn.py (nightly cycle on the laptop)
   finetune_steps: 1500   # warm-start from the champion with this many steps
   lr_scale: 0.5          # half the learning rate when fine-tuning

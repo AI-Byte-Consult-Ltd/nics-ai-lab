@@ -100,6 +100,12 @@ ADDON_KIND = "method_add_on_winner"
 SETUP_KINDS_CORE = list(SETUP_KINDS)
 _ADDONS = {"on": False, "locked": False}
 
+# Candle trades (28.11.2026, src/nics/market/candle_trades.py): on EVERY sampled candle of every
+# timeframe, a long and a short with the same stop and the same take, labelled from later candles.
+# A trial, like the two above: off by default; a loaded model decides for itself from its manifest.
+CANDLE_KIND = "candle_trade"
+_CANDLES = {"on": False, "locked": False}
+
 
 def _signal_features() -> list[str]:
     return (_SIGNAL_CORE + [f"kind_{k}" for k in SETUP_KINDS] + [f"strategy_{v}" for v in STRATEGIES]
@@ -114,12 +120,29 @@ def use_add_ons(on: bool, lock: bool = False) -> None:
     if _ADDONS["locked"] and not lock:
         return
     _ADDONS.update(on=bool(on), locked=_ADDONS["locked"] or lock)
-    SETUP_KINDS[:] = SETUP_KINDS_CORE + ([ADDON_KIND] if on else [])
+    _set_kinds()
+
+
+def _set_kinds() -> None:
+    SETUP_KINDS[:] = (SETUP_KINDS_CORE + ([ADDON_KIND] if _ADDONS["on"] else [])
+                      + ([CANDLE_KIND] if _CANDLES["on"] else []))
     SIGNAL_FEATURES[:] = _signal_features()
 
 
 def add_ons_on() -> bool:
     return _ADDONS["on"]
+
+
+def use_candle_trades(on: bool, lock: bool = False) -> None:
+    """Switch the candle-trade kind in or out of SETUP_KINDS / SIGNAL_FEATURES (in place)."""
+    if _CANDLES["locked"] and not lock:
+        return
+    _CANDLES.update(on=bool(on), locked=_CANDLES["locked"] or lock)
+    _set_kinds()
+
+
+def candle_trades_on() -> bool:
+    return _CANDLES["on"]
 
 
 # Broker / prop symbol spellings -> our symbol names (for MT5 terminal trades).

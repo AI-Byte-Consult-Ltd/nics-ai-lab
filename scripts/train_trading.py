@@ -47,7 +47,9 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from nics.common.config import load_config  # noqa: E402
 from nics.common.seed import set_seed  # noqa: E402
+from nics.market import candle_trades  # noqa: E402
 from nics.market import data as market  # noqa: E402
+from nics.market import mirror  # noqa: E402
 from nics.telemetry.events import TelemetryWriter  # noqa: E402
 from nics.training import trading as T  # noqa: E402
 from nics.training.checkpoint import export_release, save_trainer_state, sha256_of  # noqa: E402
@@ -98,7 +100,15 @@ def main() -> None:
                     help="daily trend features (trend_context.py); a warm start keeps the schema of its weights")
     ap.add_argument("--add-ons", choices=["config", "on", "off"], default="config",
                     help="add-on setups after +1 R (methods.add_on_winners, trial); a warm start keeps its schema")
+    ap.add_argument("--candle-trades", choices=["config", "on", "off"], default="config",
+                    help="learn on every candle: a long and a short with the same stop and take "
+                         "(candle_trades.py, trial); a warm start keeps its schema")
+    ap.add_argument("--val-from", default=None, help="walk-forward: validation starts here (ISO time, UTC)")
+    ap.add_argument("--test-from", default=None, help="walk-forward: test starts here (needs --val-from)")
+    ap.add_argument("--test-until", default=None, help="walk-forward: test ends here")
     args = ap.parse_args()
+    if bool(args.val_from) != bool(args.test_from):
+        sys.exit("--val-from and --test-from go together.")
 
     cfg = load_config(args.config)
     set_seed(cfg.seed)
@@ -114,6 +124,8 @@ def main() -> None:
             market.use_trend_context(args.trend_context == "on", lock=True)
         if args.add_ons != "config":
             market.use_add_ons(args.add_ons == "on", lock=True)
+        if args.candle_trades != "config":
+            market.use_candle_trades(args.candle_trades == "on", lock=True)
     t_load = time.time()
     series, H, S, info = T.build_samples(cfg, snapshot, use_public)
     print(f"Loaded {len(series)} candle series, {len(H['y'])} horizon samples, {len(S['y'])} setups "
@@ -121,8 +133,20 @@ def main() -> None:
     if len(H["y"]) == 0:
         sys.exit("No horizon samples: snapshot has too few candles for the configured window.")
     win = T.Windows(series, cfg.data.window)
-    splits = T.make_splits(H, S, cfg.data.split)
+    bounds = (market._ts(args.val_from), market._ts(args.test_from)) if args.val_from else None
+    test_until = market._ts(args.test_until) if args.test_until else None
+    splits = T.make_splits(H, S, cfg.data.split, bounds=bounds, test_until=test_until)
     (h_tr, h_va, h_te), (s_tr, s_va, s_te), (q1, q2), own = splits
+    # candle trades: a long and a short with the same stop and take on every sampled candle
+    cc = candle_trades.settings(cfg)
+    t_c = time.time()
+    C = T.build_candles(cfg, series)
+    cs = T.candle_splits(C, q1, q2, test_until)
+    use_candles = market.candle_trades_on() and int(cs["train"].sum()) > 0
+    use_mirror = market.candle_trades_on() and bool(cc["mirror"])
+    if market.candle_trades_on():
+        print(f"Candle trades: {len(C['y'])} (long {(C['dir'] > 0).sum()}, short {(C['dir'] < 0).sum()}) "
+              f"in {time.time() - t_c:.0f}s; mirror {'on' if use_mirror else 'off'}")
 
     split_info = {
         "train_until": T.iso(q1), "test_from": T.iso(q2),
@@ -134,7 +158,20 @@ def main() -> None:
                           "public_train": int((s_tr & S["public"].astype(bool)).sum()) if len(S["y"]) else 0,
                           "public_in_val_or_test": int(((s_va | s_te) & S["public"].astype(bool)).sum())
                           if len(S["y"]) else 0,
-                          "all_by_kind": by(S["kind"], np.ones(len(S["kind"]), bool)) if len(S["kind"]) else {}},
+                          "all_by_kind": by(S["kind"], np.ones(len(S["kind"]), bool)) if len(S["kind"]) else {},
+                          # how one-sided the real setups are (the mirror balances them in training)
+                          "train_long": int((S["f"][s_tr][:, 0] > 0).sum()) if len(S["y"]) else 0,
+                          "train_short": int((S["f"][s_tr][:, 0] < 0).sum()) if len(S["y"]) else 0},
+        "candle_trades": ({"enabled": True, "settings": cc, "mirror_in_training": use_mirror,
+                           "all": int(len(C["y"])), "long": int((C["dir"] > 0).sum()),
+                           "short": int((C["dir"] < 0).sum()), "time_exits": int((C["y"] < 0).sum()),
+                           "wide_stop": int(C["wide"].astype(bool).sum()),
+                           "train": int(cs["train"].sum()), "val": int(cs["val"].sum()),
+                           "test": int(cs["test"].sum()),
+                           "train_public": int((cs["train"] & C["public"].astype(bool)).sum()),
+                           "train_by_timeframe": by(C["iv"], cs["train"], market.INTERVALS)}
+                          if market.candle_trades_on() else {"enabled": False}),
+        "walk_forward": {"val_from": args.val_from, "test_from": args.test_from, "test_until": args.test_until},
         "setups_skipped": info["skipped"],
         "label_agreement_with_tracker": info["tracker_agreement"],
         "series": info["inventory"],
@@ -183,6 +220,18 @@ def main() -> None:
     if len(tr_h) == 0:
         sys.exit("No training samples before the split boundary.")
     h_va_eval = subsample(h_va, int(cfg.training.get("eval_max_samples", 20000)), rng)
+    # candle trades: every batch half from our broker candles, half from public history (when both exist)
+    c_pub = C["public"].astype(bool) if len(C["y"]) else np.zeros(0, bool)
+    tr_c_own, tr_c_pub = np.flatnonzero(cs["train"] & ~c_pub), np.flatnonzero(cs["train"] & c_pub)
+    c_va_rows = np.flatnonzero(subsample(cs["val"], 4000, rng)) if use_candles else np.zeros(0, np.int64)
+    c_w = float(cc["loss_weight"])
+
+    def candle_batch(n):
+        if len(tr_c_own) and len(tr_c_pub):
+            return np.concatenate([tr_c_own[rng.integers(0, len(tr_c_own), n // 2)],
+                                   tr_c_pub[rng.integers(0, len(tr_c_pub), n - n // 2)]])
+        src = tr_c_own if len(tr_c_own) else tr_c_pub
+        return src[rng.integers(0, len(src), n)]
     use_signal = len(tr_s) >= cfg.training.min_signal_samples
     bs, best, best_state, bad_evals = cfg.training.batch_size, float("inf"), None, 0
     t0 = time.time()
@@ -193,17 +242,50 @@ def main() -> None:
         for g in opt.param_groups:
             g["lr"] = lr
         ix = tr_h[rng.integers(0, len(tr_h), bs)]
-        xb = torch.from_numpy(win(H["sid"][ix], H["end"][ix]))
-        _, loss = model.forward_horizon(xb, torch.from_numpy(H["y"][ix].astype(np.int64)))
-        if use_signal:
+        hx, hy = win(H["sid"][ix], H["end"][ix]), H["y"][ix].astype(np.int64)
+        if use_mirror:  # every sample as it is or upside down, with equal probability
+            flip = rng.random(len(ix)) < 0.5
+            hx, hy = mirror.mirror_windows(hx, flip), mirror.mirror_horizon(hy, flip)
+        _, loss = model.forward_horizon(torch.from_numpy(hx), torch.from_numpy(hy))
+        if use_candles:
+            # one pass of the trade head: half real setups (scanner, shadow, own trades, methods),
+            # half candle trades; each half has its own loss, so neither drowns the other
+            half = bs // 2 if use_signal else 0
+            parts_x, parts_f, parts_y = [], [], []
+            if use_signal:
+                if len(tr_s_own) and len(tr_s_pub):
+                    q = half // 2
+                    jx = np.concatenate([tr_s_own[rng.integers(0, len(tr_s_own), q)],
+                                         tr_s_pub[rng.integers(0, len(tr_s_pub), half - q)]])
+                else:
+                    jx = tr_s[rng.integers(0, len(tr_s), half)]
+                parts_x.append(win(S["sid"][jx], S["end"][jx])); parts_f.append(S["f"][jx])
+                parts_y.append(S["y"][jx].astype(np.float32))
+            cx = candle_batch(bs - half)
+            parts_x.append(win(C["sid"][cx].astype(np.int64), C["end"][cx].astype(np.int64)))
+            parts_f.append(candle_trades.features(C, cx)); parts_y.append(C["y"][cx].astype(np.float32))
+            tx, tf, ty = np.concatenate(parts_x), np.concatenate(parts_f), np.concatenate(parts_y)
+            if use_mirror:
+                flip = rng.random(len(tx)) < 0.5
+                tx, tf = mirror.mirror_windows(tx, flip), mirror.mirror_setup_features(tf, flip)
+            logit, _ = model.forward_signal(torch.from_numpy(tx), torch.from_numpy(tf))
+            ty = torch.from_numpy(ty)
+            bce = torch.nn.functional.binary_cross_entropy_with_logits
+            if half:
+                loss = loss + cfg.training.signal_loss_weight * bce(logit[:half], ty[:half])
+            loss = loss + c_w * bce(logit[half:], ty[half:])
+        elif use_signal:
             if len(tr_s_own) and len(tr_s_pub):
                 half = bs // 2
                 jx = np.concatenate([tr_s_own[rng.integers(0, len(tr_s_own), half)],
                                      tr_s_pub[rng.integers(0, len(tr_s_pub), bs - half)]])
             else:
                 jx = tr_s[rng.integers(0, len(tr_s), min(bs, len(tr_s)))]
-            _, sloss = model.forward_signal(torch.from_numpy(win(S["sid"][jx], S["end"][jx])),
-                                            torch.from_numpy(S["f"][jx]),
+            sx, sf = win(S["sid"][jx], S["end"][jx]), S["f"][jx]
+            if use_mirror:
+                flip = rng.random(len(jx)) < 0.5
+                sx, sf = mirror.mirror_windows(sx, flip), mirror.mirror_setup_features(sf, flip)
+            _, sloss = model.forward_signal(torch.from_numpy(sx), torch.from_numpy(sf),
                                             torch.from_numpy(S["y"][jx].astype(np.int64)))
             loss = loss + cfg.training.signal_loss_weight * sloss
         opt.zero_grad(set_to_none=True)
@@ -216,9 +298,16 @@ def main() -> None:
             sv = (T.signal_metrics(S["y"][s_va].astype(np.int64), T.predict_signal(model, win, S, s_va))
                   if s_va.any() else {"n": 0})
             val_score = hv.get("loss", 0.0) + (cfg.training.signal_loss_weight * sv["bce"] if sv.get("n") else 0.0)
+            cv = {"n": 0}
+            if len(c_va_rows):  # the candle-trade head also decides which step is the best one
+                cv = T.signal_metrics(C["y"][c_va_rows].astype(np.int64),
+                                      T.predict_candles(model, win, C, c_va_rows, symmetric=False))
+                val_score += c_w * cv["bce"]
             print(f"step {step:5d} | train {loss.item():.4f} | val_h_loss {hv.get('loss', float('nan')):.4f} "
                   f"acc {hv.get('accuracy', float('nan')):.3f} (majority {hv.get('majority_baseline')}) "
-                  f"| val_signal auc {sv.get('auc')} n {sv.get('n')} | {time.time() - t0:.0f}s")
+                  f"| val_signal auc {sv.get('auc')} n {sv.get('n')} "
+                  + (f"| val_candle auc {cv.get('auc')} n {cv.get('n')} " if len(c_va_rows) else "")
+                  + f"| {time.time() - t0:.0f}s")
             tel.emit("training_metric", model_id=cfg.model_id, experiment_id=exp_id, step=step,
                      train_loss=round(loss.item(), 4), validation_loss=round(val_score, 4),
                      validation_accuracy=round(hv.get("accuracy", 0.0), 4), learning_rate=round(lr, 6),
@@ -241,6 +330,10 @@ def main() -> None:
     S["y"] = S["y"].astype(np.int64)
     metrics = T.final_metrics(model, win, H, S, splits, cfg)
     metrics["label_agreement_with_tracker"] = info["tracker_agreement"]
+    if market.candle_trades_on():
+        metrics["candle"] = T.candle_metrics(model, win, C, cs, series, cfg, q1, q2, test_until=test_until)
+        g = metrics["candle"]["gate"]
+        print(f"CANDLE_GATE={'PASSED' if g['passed'] else 'NOT PASSED: ' + ', '.join(g['failed'])}")
     print(json.dumps(metrics, indent=2))
 
     manifest = json.loads((exp_dir / "manifest.json").read_text(encoding="utf-8"))
