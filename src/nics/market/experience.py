@@ -22,6 +22,9 @@ the whole result of every real trade idea we produced or executed:
               recorded_r      scanner tracker's realized R / EA and own trades: (close - entry) / risk
               recorded_how    final_result or close_reason
               hit_targets, pnl
+  algo accounts (kind "algo_account", from algo_events.csv): every position our EA really opened
+              on an algo-trading account, with how it was really closed (take, stop, stop-out, by
+              hand) and the real result: recorded_r = result in $ / risk in $ at the open
   people      sent, accepted, declined, expired: what users decided on the delivered signal
               (counts only, no user ids)
   model       p_tp1 scored live in the shadow BEFORE the result was known, its error
@@ -51,7 +54,7 @@ FIELDS = ["id", "kind", "symbol", "group", "direction", "t", "entry", "sl", "tp1
           "tp1_first", "bars_to_result", "r_plan", "mfe_r", "mae_r",
           "after_best_r", "after_worst_r", "after_close_r", "stopped_then_target", "took_then_ran", "took_then_back",
           "recorded_r", "recorded_how", "hit_targets", "pnl", "delivery_status", "strength",
-          "sent", "accepted", "declined", "expired", "p_tp1", "error", "expected_r"]
+          "sent", "accepted", "declined", "expired", "p_tp1", "error", "expected_r", "account"]
 
 
 def group_of(sym: str) -> str:
@@ -129,6 +132,56 @@ def _recorded(snapshot: Path) -> dict[str, dict]:
     return rec
 
 
+def _algo_trades(snapshot: Path, known: set[str]) -> tuple[list[dict], dict[str, dict], dict]:
+    """Positions the EA opened on our algo-trading accounts, each matched to its close.
+    Returns (setups, recorded close by setup id, counts). A close names its position only by
+    account, side, lot and the start of the signal id, so the earliest open that fits is taken
+    (the same rule as the daily account report)."""
+    ev, seen = [], []
+    for r in sorted(market._read(snapshot / "algo_events.csv"), key=lambda r: r.get("received_at") or ""):
+        t = _ts(r.get("received_at"))
+        if t is None:
+            continue
+        key = (r.get("mt5_login"), r.get("decision"), r.get("signal_id"), r.get("lot"), r.get("entry"))
+        if any(k == key and abs(t - t0) < 60 for k, t0 in seen[-50:]):  # the EA sometimes reports twice
+            continue
+        seen.append((key, t))
+        ev.append({**r, "t": t, "lot_f": market._f(r.get("lot")) or 0.0})
+    opens = [e for e in ev if e.get("decision") == "LIVE_OPENED"]
+    closes = [e for e in ev if str(e.get("decision") or "").startswith("CLOSED_")]
+    used: set[int] = set()
+    close_of: dict[int, dict] = {}
+    for c in closes:
+        for n, o in enumerate(opens):
+            if (n not in used and o["t"] <= c["t"] and o.get("mt5_login") == c.get("mt5_login")
+                    and o.get("direction") == c.get("direction") and abs(o["lot_f"] - c["lot_f"]) < 1e-9
+                    and str(o.get("signal_id") or "").startswith(str(c.get("signal_id") or "\0"))):
+                used.add(n)
+                close_of[n] = c
+                break
+    setups, rec = [], {}
+    counts = {"opens": len(opens), "closes": len(closes), "closes_matched": len(close_of), "bad_levels": 0, "no_candles": 0}
+    for n, o in enumerate(opens):
+        sym = market.canonical_symbol(o.get("symbol") or "", known)
+        entry, sl, tp = market._f(o.get("entry")), market._f(o.get("stop_loss")), market._f(o.get("tp1"))
+        d = 1 if str(o.get("direction")).upper() in ("LONG", "BUY", "1") else -1
+        if sym is None:
+            counts["no_candles"] += 1
+            continue
+        if None in (entry, sl, tp) or not ((sl < entry < tp) if d > 0 else (tp < entry < sl)):
+            counts["bad_levels"] += 1
+            continue
+        sid = f"algo-{o.get('mt5_login')}-{o.get('id')}"
+        setups.append({"id": sid, "kind": "algo_account", "symbol": sym, "direction": d, "t": o["t"],
+                       "entry": entry, "sl": sl, "tp1": tp, "account": str(o.get("mt5_login") or "")})
+        c, risk = close_of.get(n), market._f(o.get("risk_amount"))
+        pnl = market._f(c.get("risk_amount")) if c else None
+        rec[sid] = {"recorded_r": pnl / risk if pnl is not None and risk else None,
+                    "recorded_how": c.get("decision") if c else "OPEN", "hit_targets": "", "pnl": pnl,
+                    "closed_at": c["t"] if c else None}
+    return setups, rec, counts
+
+
 def _decisions(snapshot: Path) -> dict[str, dict]:
     out = {}
     for r in market._read(snapshot / "signal_decisions.csv"):
@@ -157,6 +210,9 @@ def build(snapshot: Path, interval: str = "15min", max_bars: int = 192, predicti
         market.bar_features(s)
     setups, skipped = market.load_setups(snapshot, set(series))
     recorded, decisions, preds = _recorded(snapshot), _decisions(snapshot), _predictions(predictions)
+    algo, algo_rec, algo_counts = _algo_trades(snapshot, set(series))  # report only: never a training setup
+    setups = setups + algo
+    recorded.update(algo_rec)
     out = []
     for st in setups:
         s = series[st["symbol"]]
@@ -169,7 +225,7 @@ def build(snapshot: Path, interval: str = "15min", max_bars: int = 192, predicti
         rr = abs(tp - entry) / risk
         rec = {"id": st["id"], "kind": st["kind"], "symbol": st["symbol"], "group": group_of(st["symbol"]),
                "direction": d, "t": st["t"], "entry": entry, "sl": sl, "tp1": tp, "reward_risk": rr, "cost_r": cost,
-               "atr_ok": bool(a > 0)}
+               "atr_ok": bool(a > 0), "account": st.get("account", "")}
         rec.update(path_outcome(s, k0, d, entry, sl, tp, max_bars, P))
         y = rec["tp1_first"]
         rec["r_plan"] = None if y is None else (rr if y == 1 else -1.0) - cost
@@ -183,7 +239,7 @@ def build(snapshot: Path, interval: str = "15min", max_bars: int = 192, predicti
             if at < t_res:  # scored before the result was known: a real forecast
                 rec.update(p_tp1=p, error=p - y, expected_r=p * rr - (1 - p) - cost)
         out.append(rec)
-    notes = {"skipped": skipped, "setups": len(setups), "has_decisions": bool(decisions), "has_predictions": bool(preds),
+    notes = {"skipped": skipped, "setups": len(setups), "algo": algo_counts, "has_decisions": bool(decisions), "has_predictions": bool(preds),
              "interval": interval, "max_bars": max_bars}
     return out, notes
 
@@ -224,17 +280,35 @@ def _block(rs: list[dict]) -> dict:
 
 
 def summarise(recs: list[dict]) -> dict:
-    """The nightly experience report: results, what the plan missed, what people chose, where the model errs."""
-    out = {"all": _block(recs)}
+    """The nightly experience report: results, what the plan missed, what people chose, where the model errs.
+    Positions of the algo accounts are the same scanner ideas executed (per account, per part of the
+    take ladder), so they are counted only in their own blocks, never in the totals."""
+    ideas = [r for r in recs if r["kind"] != "algo_account"]
+    out = {"all": _block(ideas)}
     for key in ("kind", "group", "symbol"):
-        vals = sorted({r[key] for r in recs})
-        out[f"by_{key}"] = {v: _block([r for r in recs if r[key] == v]) for v in vals}
-    out["by_side"] = {name: _block([r for r in recs if r["direction"] == d]) for name, d in (("long", 1), ("short", -1))}
+        src = recs if key == "kind" else ideas
+        vals = sorted({r[key] for r in src})
+        out[f"by_{key}"] = {v: _block([r for r in src if r[key] == v]) for v in vals}
+    out["by_side"] = {name: _block([r for r in ideas if r["direction"] == d]) for name, d in (("long", 1), ("short", -1))}
     sent = [r for r in recs if r.get("sent")]
     if sent:
         out["people"] = {"delivered_signals": len(sent),
                          "accepted_by_someone": _block([r for r in sent if r["accepted"]]),
                          "nobody_accepted": _block([r for r in sent if not r["accepted"]])}
+    # our algo-trading accounts: how positions were really closed and what that gave, in R of the open risk;
+    # for positions closed by hand, what the untouched plan (first of stop / take) did from the same entry
+    algo = [r for r in recs if r["kind"] == "algo_account" and r["recorded_r"] is not None]
+    if algo:
+        def how(rs):
+            m, n = _mean([r["recorded_r"] for r in rs])
+            return {"n": n, "recorded_r": m, "total_usd": round(float(sum(r["pnl"] or 0.0 for r in rs)), 2)}
+        hand = [r for r in algo if r["recorded_how"] == "CLOSED_OTHER" and r["r_plan"] is not None]
+        out["algo"] = {"all": how(algo),
+                       "by_close": {h: how([r for r in algo if r["recorded_how"] == h])
+                                    for h in sorted({r["recorded_how"] for r in algo})},
+                       "by_account": {a: how([r for r in algo if r["account"] == a]) for a in sorted({r["account"] for r in algo})},
+                       "by_hand_vs_plan": ({"n": len(hand), "closed_by_hand_r": _mean([r["recorded_r"] for r in hand])[0],
+                                            "plan_r": _mean([r["r_plan"] for r in hand])[0]} if hand else None)}
     # tracker against candles: do our recorded results agree with what candles say
     both = [r for r in recs if r["tp1_first"] is not None and r["recorded_r"] is not None and r["kind"].startswith("scanner")]
     if both:

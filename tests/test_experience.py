@@ -147,6 +147,41 @@ def main() -> None:
         assert 50 <= m["n"] <= 75 and m["bias"] > 0.2 and m["brier"] > m["base_brier"]  # a constant 0.9 is a bad forecast
         assert sm["all"]["resolved"] == len(res)
 
+        # algo accounts: opens matched to their closes, the real result in R of the open risk
+        t0 = datetime(2026, 1, 10, tzinfo=timezone.utc)
+        px = {r[3]: float(r[7]) for r in rows[1:] if r[1] == "XAU/USD" and r[2] == "15min"}
+
+        def at(minutes):
+            return (t0 + timedelta(minutes=minutes)).isoformat()
+        c0 = px[at(0)]
+        ev = [  # id, login, decision, symbol, direction, lot, entry, stop, take, risk or result in $, signal id, time
+            [1, 111, "LIVE_OPENED", "XAUUSD+", "LONG", 0.02, c0, c0 * 0.99, c0 * 1.01, 20.0, "NICS-XAUUSD-20260110-000000-01", at(1)],
+            [2, 111, "LIVE_OPENED", "XAUUSD+", "LONG", 0.02, c0, c0 * 0.99, c0 * 1.01, 20.0, "NICS-XAUUSD-20260110-000000-01", at(1.2)],
+            [3, 111, "LIVE_OPENED", "XAUUSD+", "LONG", 0.01, c0, c0 * 0.99, c0 * 1.02, 10.0, "NICS-XAUUSD-20260110-000000-02", at(2)],
+            [4, 222, "LIVE_OPENED", "XAUUSD+", "LONG", 0.02, c0, c0 * 0.99, c0 * 1.01, 40.0, "NICS-XAUUSD-20260110-000000-01", at(3)],
+            [5, 111, "CLOSED_TP", "XAUUSD", "LONG", 0.02, c0 * 1.01, 0, 0, 19.0, "NICS-XAUUSD-20260110-", at(60)],
+            [6, 111, "CLOSED_OTHER", "XAUUSD", "LONG", 0.01, c0 * 0.998, 0, 0, -2.0, "NICS-XAUUSD-20260110-", at(90)],
+            [7, 222, "CLOSED_SL", "XAUUSD", "LONG", 0.02, c0 * 0.99, 0, 0, -41.0, "NICS-XAUUSD-20260110-", at(120)],
+            [8, 111, "LIVE_OPENED", "UNKNOWN", "LONG", 0.01, 5.0, 4.0, 6.0, 10.0, "NICS-UNKNOWN-1", at(4)],
+            [9, 111, "LIVE_OPENED", "XAUUSD+", "SHORT", 0.01, c0, c0 * 0.99, c0 * 1.01, 10.0, "NICS-XAUUSD-20260110-000500-01", at(5)],
+        ]
+        with open(snap / "algo_events.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["id", "mt5_login", "decision", "symbol", "direction", "lot", "entry", "stop_loss", "tp1", "risk_amount",
+                        "signal_id", "received_at"])
+            w.writerows(ev)
+        recs3, notes3 = xp.build(snap, predictions=pred)
+        assert notes3["algo"] == {"opens": 5, "closes": 3, "closes_matched": 3, "bad_levels": 1, "no_candles": 1}, notes3["algo"]
+        al = {r["id"]: r for r in recs3 if r["kind"] == "algo_account"}
+        assert set(al) == {"algo-111-1", "algo-111-3", "algo-222-4"}  # the repeated report of the same open is dropped
+        assert al["algo-111-1"]["recorded_how"] == "CLOSED_TP" and abs(al["algo-111-1"]["recorded_r"] - 0.95) < 1e-9
+        assert al["algo-111-3"]["recorded_how"] == "CLOSED_OTHER" and abs(al["algo-111-3"]["recorded_r"] + 0.2) < 1e-9
+        assert al["algo-222-4"]["recorded_how"] == "CLOSED_SL" and al["algo-222-4"]["account"] == "222"
+        sm3 = xp.summarise(recs3)
+        assert sm3["all"] == sm["all"]  # executed positions never change the totals of trade ideas
+        assert sm3["by_kind"]["algo_account"]["n"] == 3 and sm3["algo"]["all"]["n"] == 3
+        assert sm3["algo"]["by_close"]["CLOSED_SL"]["total_usd"] == -41.0 and set(sm3["algo"]["by_account"]) == {"111", "222"}
+
         # the nightly script
         out = tmp / "out"
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / "experience_report.py"), "--snapshot", str(snap),
@@ -155,9 +190,10 @@ def main() -> None:
         last = json.loads(r.stdout.strip().splitlines()[-1])
         assert last["all"]["resolved"] == len(res) and last["people"]["delivered_signals"] == 120
         lines = list(csv.DictReader(open(out / "experience.csv", newline="", encoding="utf-8")))
-        assert len(lines) == len(recs2) and set(lines[0]) == set(xp.FIELDS)
+        assert len(lines) == len(recs3) and set(lines[0]) == set(xp.FIELDS)
         text = (out / "experience_last.txt").read_text(encoding="utf-8")
         assert "фильтр" not in text and "Решения пользователей" in text and "не прогноз" in text
+        assert "Счета алготрейдинга, реальные закрытия (3 позиций)" in text and last["algo"]["all"]["n"] == 3
         assert json.loads((out / "experience_last.json").read_text(encoding="utf-8"))["all"]["n"] == len(recs2)
         print(text)
     finally:

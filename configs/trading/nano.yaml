@@ -89,6 +89,10 @@ forecast:                # forecast with uncertainty (research program stage 2, 
                          # it becomes champion only if its usual validation score is better
   loss_weight: 1.0
 
+research_night:          # scripts/research_night.py, run by self_learn after the champion is settled (stage 4)
+  enabled: true          # hypotheses about every coded rule + the ledger, market states of the champion
+  timeout_hours: 2       # per step; a step that runs longer is dropped for the night, the rest goes on
+
 self_learning:           # scripts/self_learn.py (nightly cycle on the laptop)
   finetune_steps: 1500   # warm-start from the champion with this many steps
   lr_scale: 0.5          # half the learning rate when fine-tuning

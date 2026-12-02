@@ -162,6 +162,7 @@ def main() -> None:
     ap.add_argument("--config", default=str(ROOT / "configs/trading/nano.yaml"))
     ap.add_argument("--snapshot", default=None)
     ap.add_argument("--skip-fetch", action="store_true")
+    ap.add_argument("--no-research", action="store_true", help="skip the self-research step of the night (research_night.py)")
     ap.add_argument("--mt5-label", default=None, help="label of the MT5 account open in the terminal")
     ap.add_argument("--from-scratch", action="store_true", help="also train a model from random weights now")
     ap.add_argument("--candles", action="store_true",
@@ -435,6 +436,15 @@ def main() -> None:
             except Exception as e:  # noqa: BLE001 - a trial must never break the nightly cycle
                 log(f"candle trader skipped: {str(e)[-1500:]}")
 
+        # 4c. self-research of the night (research program stage 4): hypotheses about every coded rule
+        # with the ledger, and market states of the champion. Research only; never fails the cycle.
+        if (cfg.get("research_night") or {}).get("enabled", True) and not args.no_research:
+            try:
+                out = run([py, "scripts/research_night.py", "--config", args.config, "--snapshot", str(snap)], log)
+                report["research_night"] = json.loads(out.strip().splitlines()[-1])
+            except Exception as e:  # noqa: BLE001
+                log(f"research night skipped: {str(e)[-1500:]}")
+
         # 5. housekeeping: old snapshots, resume checkpoints of experiments that were not promoted
         keep = int(sl.get("keep_snapshots", 3))
         snaps = sorted(p for p in (ROOT / "data" / "market").glob("*") if p.is_dir())
@@ -462,7 +472,8 @@ def main() -> None:
                          for p in (base / "shadow" / "direction_last.txt", base / "shadow" / "rules_last.txt",
                                    base / "shadow" / "experience_last.txt",
                                    base / "shadow" / "outcome_trial_last.txt",
-                                   base / "shadow" / "forecast_trial_last.txt")
+                                   base / "shadow" / "forecast_trial_last.txt",
+                                   base / "shadow" / "research_last.txt")
                          if p.exists()]
                 if texts:
                     push("nics-trading", "direction", report.get("direction_shadow") or {},

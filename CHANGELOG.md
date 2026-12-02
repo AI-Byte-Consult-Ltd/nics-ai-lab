@@ -14,6 +14,34 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.30.0] - 2026-12-02
+
+### Added
+- Market states (research program, stage 3): `market/states.py` and `scripts/states_research.py`.
+  The encoder output of a trained model is cut into 6 groups by k-means on the model's training
+  period and compared with five hand-made states on its test period: how much of the spread of
+  the later move (size after 5 / 15 / 30 bars, direction after 15) a state removes, against
+  shuffled labels and against the usual behaviour of the instrument. First measurement in
+  `docs/research_program_2026-12-02.md` (public D1 + W1, one model, one test period).
+- Self-research every night (stage 4): `scripts/research_night.py`, step 4c of `self_learn.py`
+  (`--no-research` skips it, config block `research_night`). Hypotheses for all five rule
+  families, the states study, and a summary of the night on the private dashboard
+  (`shadow/research_last.txt`). A failed step is named in the summary and does not stop the night.
+- Real closes of the algo-trading accounts in the experience report: new optional snapshot table
+  `algo_events.csv` (opens and closes the EA reports), section per account and per way of closing.
+  Report only, never training.
+
+### Changed
+- Hypothesis ledger: ids no longer depend on the date range and the numeric thresholds, so a
+  hypothesis keeps its id from night to night; rows keep the first test date and the previous
+  verdict when it changes. Rows with old ids are dropped once and retested (`key` 2).
+- `fetch_market_data.py`: a failed optional table (`signal_decisions`, `algo_events`) gives an
+  empty file instead of stopping the nightly cycle.
+
+### Not built
+- The other rules of the registry are not event sets of the hypothesis engine yet (five of them
+  are); "where the model was most wrong" is listed in the summary, not turned into hypotheses.
+
 ## [0.29.0] - 2026-12-02
 
 ### Added
