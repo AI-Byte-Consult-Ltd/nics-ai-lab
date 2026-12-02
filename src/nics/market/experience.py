@@ -65,8 +65,10 @@ def _ts(v) -> float | None:
         return None
 
 
-def path_outcome(s, k0: int, d: int, entry: float, sl: float, tp: float, max_bars: int, P: dict | None = None) -> dict:
-    """What candles say happened to the plan from bar k0 on, and what price did after the result."""
+def path_outcome(s, k0: int, d: int, entry: float, sl: float, tp: float, max_bars: int, P: dict | None = None,
+                 known: tuple | None = None) -> dict:
+    """What candles say happened to the plan from bar k0 on, and what price did after the result.
+    known = (label, resolving bar) when the caller has already run data.signal_outcome."""
     P = {**PARAMS, **(P or {})}
     risk = abs(entry - sl)
     out = {k: None for k in ("tp1_first", "bars_to_result", "mfe_r", "mae_r", "after_best_r", "after_worst_r",
@@ -75,16 +77,15 @@ def path_outcome(s, k0: int, d: int, entry: float, sl: float, tp: float, max_bar
         return out
     rr = abs(tp - entry) / risk
 
-    def fav(k):
-        return ((s.h[k] - entry) if d > 0 else (entry - s.l[k])) / risk
+    def fav(lo, hi):  # furthest move for the trade over bars lo..hi, in R
+        return float(((s.h[lo:hi + 1].max() - entry) if d > 0 else (entry - s.l[lo:hi + 1].min())) / risk)
 
-    def adv(k):
-        return ((entry - s.l[k]) if d > 0 else (s.h[k] - entry)) / risk
+    def adv(lo, hi):  # furthest move against it
+        return float(((entry - s.l[lo:hi + 1].min()) if d > 0 else (s.h[lo:hi + 1].max() - entry)) / risk)
 
-    y, k_end = market.signal_outcome(s, k0, d, sl, tp, max_bars)
+    y, k_end = known if known is not None else market.signal_outcome(s, k0, d, sl, tp, max_bars)
     last = k_end if k_end is not None else min(k0 + max_bars, len(s.c)) - 1
-    mfe = max(0.0, max(fav(k) for k in range(k0, last + 1)))
-    mae = max(0.0, max(adv(k) for k in range(k0, last + 1)))
+    mfe, mae = max(0.0, fav(k0, last)), max(0.0, adv(k0, last))
     out.update(mfe_r=min(mfe, rr) if y == 1 else mfe, mae_r=min(mae, 1.0) if y == 0 else mae)
     if y is None:
         return out
@@ -92,9 +93,8 @@ def path_outcome(s, k0: int, d: int, entry: float, sl: float, tp: float, max_bar
     end = k_end + int(P["after_bars"])
     if end >= len(s.c):  # the day after the result is not over yet
         return out
-    best = max(fav(k) for k in range(k_end + 1, end + 1))
-    worst = max(adv(k) for k in range(k_end + 1, end + 1))
-    out.update(after_best_r=float(best), after_worst_r=float(worst),
+    best, worst = fav(k_end + 1, end), adv(k_end + 1, end)
+    out.update(after_best_r=best, after_worst_r=worst,
                after_close_r=float((s.c[end] - entry) * d / risk),
                stopped_then_target=bool(y == 0 and best >= rr),
                took_then_ran=bool(y == 1 and best >= rr * (1 + P["run_extra"])),

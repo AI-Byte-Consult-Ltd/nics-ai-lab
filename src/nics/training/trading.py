@@ -18,6 +18,7 @@ import torch
 from safetensors.torch import load_file
 
 from nics.market import candle_trades
+from nics.market import experience
 from nics.market import data as market
 from nics.market import methods as methodologies
 from nics.market import mirror
@@ -48,6 +49,44 @@ class Windows:
             sd = v.std()
             out[n, :, VOL_COL] = (v - v.mean()) / sd if sd > 0 else 0.0
         return out
+
+
+# The whole result of a trade as numbers the outcome head learns (trial since 0.28.0). All in units
+# of the trade's own risk, measured in the trade direction, so a mirrored chart gives the same numbers.
+#   mfe_r        furthest move for the trade until the result (capped)
+#   mae_r        furthest move against it until the result
+#   time_share   candles until the result / candles allowed
+#   after_best_r furthest move for the trade in the day AFTER the result (a stopped trade that
+#                then reaches its target shows up here). Known later than the label: see `ta`.
+OUTCOME_NAMES = ["mfe_r", "mae_r", "time_share", "after_best_r"]
+OUTCOME_CAP = 4.0
+_OUTCOMES = {"on": None}  # None = follow the config
+
+
+def use_outcomes(on: bool | None) -> None:
+    _OUTCOMES["on"] = on
+
+
+def outcomes_on(cfg) -> bool:
+    if _OUTCOMES["on"] is not None:
+        return bool(_OUTCOMES["on"])
+    return bool((cfg.get("outcomes") or {}).get("enabled", False))
+
+
+def outcome_targets(s, k0: int, st: dict, max_bars: int, known: tuple | None = None) -> tuple[list[float], float]:
+    """(targets in OUTCOME_NAMES order, time when the last of them became known)."""
+    day = max(1, int(86400 // s.bar_seconds))
+    o = experience.path_outcome(s, k0, st["direction"], st["entry"], st["sl"], st["tp1"], max_bars, {"after_bars": day},
+                                known=known)
+    nan = float("nan")
+    if o["tp1_first"] is None:
+        return [nan] * len(OUTCOME_NAMES), float("inf")
+    k_end = k0 + o["bars_to_result"] - 1
+    after, ta = nan, float("inf")
+    if o["after_best_r"] is not None:
+        after = float(np.clip(o["after_best_r"], -OUTCOME_CAP, OUTCOME_CAP))
+        ta = float(s.t[k_end + day] + s.bar_seconds)
+    return [min(o["mfe_r"], OUTCOME_CAP), min(o["mae_r"], OUTCOME_CAP), o["bars_to_result"] / max_bars, after], ta
 
 
 def setup_features(st: dict, s, i: int, room: np.ndarray) -> list[float]:
@@ -125,7 +164,7 @@ def build_samples(cfg, snapshot: Path, use_public: bool, label_setups: bool = Tr
     if mirror_scanner:
         setups += [market.mirror_setup(st) for st in setups if st["kind"].startswith("scanner")]
     tracker = market.recorded_tp1(snapshot)
-    S = {k: [] for k in ("sid", "end", "f", "y", "t0", "t1", "rr", "cost", "kind", "id", "public")}
+    S = {k: [] for k in ("sid", "end", "f", "y", "t0", "t1", "rr", "cost", "kind", "id", "public", "o", "ta")}
     max_hours = d.signal_max_bars * market.INTERVAL_SECONDS[sig_iv] / 3600
     agree = {"n": 0, "same": 0}
 
@@ -148,6 +187,7 @@ def build_samples(cfg, snapshot: Path, use_public: bool, label_setups: bool = Tr
             skip(f"{st['kind']}:no_window")
             continue
         y, t1 = -1, np.inf
+        o, ta = [float("nan")] * len(OUTCOME_NAMES), np.inf
         if label_setups:
             k0 = int(np.searchsorted(s.t, st["t"], side="left"))  # outcome from the bar in progress on
             y, k_end = market.signal_outcome(s, k0, st["direction"], st["sl"], st["tp1"], max_bars)
@@ -155,6 +195,7 @@ def build_samples(cfg, snapshot: Path, use_public: bool, label_setups: bool = Tr
                 skip(f"{st['kind']}:no_outcome_yet")
                 continue
             t1 = s.t[k_end] + s.bar_seconds
+            o, ta = outcome_targets(s, k0, st, max_bars, known=(y, k_end))
             if st["id"] in tracker:
                 agree["n"] += 1; agree["same"] += int(tracker[st["id"]] == y)
         f = setup_features(st, s, i, sroom)
@@ -162,9 +203,11 @@ def build_samples(cfg, snapshot: Path, use_public: bool, label_setups: bool = Tr
         S["t0"].append(st["t"]); S["t1"].append(t1)
         S["rr"].append(f[4]); S["cost"].append(f[5] / f[2])  # round-trip spread in R
         S["kind"].append(st["kind"]); S["id"].append(st["id"]); S["public"].append(pub)
-    S = {k: np.array(v, dtype=np.float32 if k == "f" else None) for k, v in S.items()}
+        S["o"].append(o); S["ta"].append(ta)
+    S = {k: np.array(v, dtype=np.float32 if k in ("f", "o") else None) for k, v in S.items()}
     if len(S["f"]) == 0:
         S["f"] = np.zeros((0, len(market.SIGNAL_FEATURES)), dtype=np.float32)
+        S["o"] = np.zeros((0, len(OUTCOME_NAMES)), dtype=np.float32)
     return series, H, S, {"skipped": skipped, "tracker_agreement": agree, "inventory": inventory}
 
 
@@ -330,6 +373,45 @@ def candle_metrics(model, win, C, cs, series, cfg, q1, q2, test_until=None, rng=
     return out
 
 
+def train_outcomes(S, q1: float) -> np.ndarray:
+    """Outcome targets a model may learn from when training ends at q1: the day after the result
+    must be over before q1 too, otherwise that number is hidden (no look into validation)."""
+    o = S["o"].copy()
+    if len(o):
+        o[S["ta"] >= q1, OUTCOME_NAMES.index("after_best_r")] = np.nan
+    return o
+
+
+@torch.no_grad()
+def predict_outcomes(model, win, S, mask, bs=512) -> np.ndarray:
+    model.eval()
+    sid, end, f = S["sid"][mask], S["end"][mask], S["f"][mask]
+    out = [model.forward_trade(torch.from_numpy(win(sid[k:k + bs], end[k:k + bs])), torch.from_numpy(f[k:k + bs]))[1].numpy()
+           for k in range(0, len(sid), bs)]
+    model.train()
+    return np.concatenate(out) if out else np.zeros((0, len(OUTCOME_NAMES)), dtype=np.float32)
+
+
+def outcome_metrics(model, win, S, s_tr, mask, q1: float) -> dict:
+    """Error of the outcome head on `mask` against a forecast without knowledge: the middle value
+    of the training trades, the same number for every trade. skill > 0 = better than that."""
+    if model.outcome_head is None or not mask.any():
+        return {"n": 0}
+    pred, true, base = predict_outcomes(model, win, S, mask), S["o"][mask], train_outcomes(S, q1)[s_tr]
+    out = {"n": int(mask.sum())}
+    for j, name in enumerate(OUTCOME_NAMES):
+        ok = ~np.isnan(true[:, j])
+        ref = base[:, j][~np.isnan(base[:, j])]
+        if ok.sum() < 20 or len(ref) < 20:
+            out[name] = {"n": int(ok.sum())}
+            continue
+        err = float(np.abs(pred[ok, j] - true[ok, j]).mean())
+        naive = float(np.abs(np.median(ref) - true[ok, j]).mean())
+        out[name] = {"n": int(ok.sum()), "mean_abs_error": round(err, 4), "no_knowledge_error": round(naive, 4),
+                     "skill": round(1 - err / naive, 4) if naive > 0 else None}
+    return out
+
+
 def signal_metrics(y, p):
     if len(y) == 0:
         return {"n": 0}
@@ -388,7 +470,13 @@ def new_model(cfg) -> NicsTradingModel:
     return NicsTradingModel(NicsTradingConfig(
         n_features=len(market.BAR_FEATURES), n_signal_features=len(market.SIGNAL_FEATURES),
         d_model=cfg.model.d_model, n_layers=cfg.model.n_layers, n_heads=cfg.model.n_heads,
-        max_seq_len=cfg.data.window, dropout=cfg.model.dropout))
+        max_seq_len=cfg.data.window, dropout=cfg.model.dropout,
+        n_outcome=len(OUTCOME_NAMES) if outcomes_on(cfg) else 0))
+
+
+def release_has_outcomes(release_dir: Path) -> bool:
+    """True when these weights carry the outcome head (releases before 0.28.0 never do)."""
+    return any(k.startswith("outcome_head.") for k in load_file(str(Path(release_dir) / "model.safetensors")))
 
 
 def lock_schema_from(manifest: dict) -> None:
@@ -409,7 +497,9 @@ def load_release(release_dir: Path, cfg) -> tuple[NicsTradingModel, dict]:
     lock_schema_from(manifest)
     if not schema_matches(manifest):
         raise ValueError("feature schema of these weights differs from the current code; retrain from scratch")
+    weights = load_file(str(release_dir / "model.safetensors"))
+    use_outcomes(any(k.startswith("outcome_head.") for k in weights))  # the layout these weights were trained with
     model = new_model(cfg)
-    model.load_state_dict(load_file(str(release_dir / "model.safetensors")))
+    model.load_state_dict(weights)
     model.eval()
     return model, manifest

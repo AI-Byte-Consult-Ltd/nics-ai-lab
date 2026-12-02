@@ -75,6 +75,13 @@ candle_trades:           # learn on EVERY candle (src/nics/market/candle_trades.
     min_mean_r: 0.0            # average R after the spread
     min_regime_r: -0.05        # and not losing in up weeks nor in down weeks
 
+outcomes:                # the whole result of a trade as a learning target (research program stage 1b, 02.12.2026)
+  enabled: false         # third head: how far price went for the trade and against it, how long until the result,
+                         # how far it went in the day after (a stopped trade that then reached its target is seen)
+  trial: true            # self_learn trains one extra fresh model WITH it (first night, then on scratch nights);
+                         # it becomes champion only if its validation score on "take before stop" is better
+  loss_weight: 0.5
+
 self_learning:           # scripts/self_learn.py (nightly cycle on the laptop)
   finetune_steps: 1500   # warm-start from the champion with this many steps
   lr_scale: 0.5          # half the learning rate when fine-tuning

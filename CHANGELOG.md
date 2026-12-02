@@ -14,6 +14,32 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.28.0] - 2026-12-02
+
+### Added
+- Outcome head (trial): the model can learn the whole result of a real trade, not only "TP1
+  before the stop". Optional third head of `NicsTradingModel` (`n_outcome`, off by default) with
+  four numbers per setup in units of the trade's risk: furthest move for the trade, furthest move
+  against it, share of the allowed time until the result, furthest move for the trade in the day
+  after the result. Targets come from `experience.path_outcome`; unknown ones are skipped by the
+  loss; the day-after number is hidden in training when that day ends after the training
+  boundary (no look into validation). `train_trading.py --outcomes on|off|config`, config block
+  `outcomes` (enabled false, trial true, loss_weight 0.5). `metrics.json` gets `outcome`: error
+  per number on validation and test against a forecast without knowledge (training median).
+- `self_learn.py`: outcome trial next to the trend and add-on trials (first night, then on
+  scratch nights): a fresh model with the head, judged by the unchanged validation score, which
+  does not contain the head's own loss. Summary in `shadow/outcome_trial_last.json` and `.txt`
+  (the text goes to the private dashboard). Test `tests/test_outcome_head.py`.
+
+### Compatibility
+- A model without the head has the same weights layout and the same outputs as before; every
+  existing release loads unchanged. `load_release` and a warm start follow the layout of the
+  weights, whatever the config says.
+
+### Notes
+- Not measured on real data yet: the first numbers come from the next nightly cycle. On trial
+  nights the cycle is longer by one training run.
+
 ## [0.27.0] - 2026-12-02
 
 ### Added
