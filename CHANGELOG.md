@@ -14,6 +14,26 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.33.0] - 2026-12-02
+
+### Added
+- Transfer beyond trading (`scripts/transfer_research.py`, research program direction 12): six
+  artificial systems drawn as candle charts (random walk as the control, harmonic, damped and
+  coupled oscillators, logistic map, one-dimensional cellular automaton), with training parameters
+  and unseen test parameters. Three models of one architecture learn the 5 / 15 / 30 bar forecast:
+  random weights, the weights of a trained NICS Trading model, and those weights shuffled inside
+  every tensor (same scale, no knowledge). Skill against the forecast without knowledge at several
+  steps and seeds; "knowledge helps" only when the NICS weights beat BOTH other models by more than
+  two standard errors. Every run is appended to `experiments/research/runs.jsonl`.
+- First measurement (cloud, 300 steps, 3 seeds, weights `cloud-forecast-d1`): ahead of both other
+  models on the three oscillators at the end of training (skill about +0.19 against +0.01 from
+  random weights and +0.09 to +0.12 shuffled), no difference on the cellular automaton, slightly
+  worse on the logistic map and the random walk. The early lead is also there on the random walk,
+  so it is not counted as transfer. Coverage on unseen oscillator periods is poor for every model
+  (26 to 49 % instead of 80 %). A candidate finding from one set of weights; a simulation says
+  nothing about the physical world.
+- `tests/test_transfer.py`.
+
 ## [0.32.0] - 2026-12-02
 
 ### Added
