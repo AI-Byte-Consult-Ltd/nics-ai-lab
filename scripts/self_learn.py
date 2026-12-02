@@ -141,6 +141,46 @@ def outcome_text(t: dict) -> str:
     return "\n".join(L)
 
 
+def gate_verdict(cand: dict, champ_fresh: dict, cand_fresh: dict, now: datetime, days: float, min_n: int,
+                 max_days: float) -> tuple[str, str]:
+    """Independent test before a candidate replaces the champion (Alexander, 02.12.2026).
+    Both frozen models are scored on our own setups that appeared after the candidate was nominated.
+    Returns (decision, reason); decision is wait / promote / drop."""
+    age = (now - datetime.fromisoformat(cand["nominated_at"])).total_seconds() / 86400
+    n = min(int(champ_fresh.get("n") or 0), int(cand_fresh.get("n") or 0))
+    if age < days:
+        return "wait", f"{age:.1f} of {days:g} days in the shadow, {n} fresh results"
+    if n < min_n:
+        if age >= max_days:
+            return "drop", f"only {n} fresh results in {age:.0f} days (need {min_n})"
+        return "wait", f"{n} fresh results, need {min_n}"
+    a, b = cand_fresh.get("bce"), champ_fresh.get("bce")
+    if a is None or b is None:
+        return "wait", "fresh results cannot be scored yet"
+    if a < b:
+        return "promote", f"fresh data: candidate {a:.4f} vs champion {b:.4f} on {n} results (lower is better)"
+    return "drop", f"fresh data: candidate {a:.4f} is not better than champion {b:.4f} on {n} results"
+
+
+def rollback(base: Path, log) -> None:
+    """Put the previous champion back (its release folder is kept under its experiment id)."""
+    champ_json = base / "champion.json"
+    cur = json.loads(champ_json.read_text()) if champ_json.exists() else None
+    prev_id = cur and cur.get("replaced")
+    rel = base / str(prev_id) / "release"
+    if not prev_id or not (rel / "model.safetensors").exists():
+        sys.exit(f"nothing to roll back to: previous champion {prev_id} has no release folder in {base}")
+    shutil.rmtree(base / "champion", ignore_errors=True)
+    shutil.copytree(rel, base / "champion")
+    new = {"experiment_id": prev_id, "release": str(rel), "promoted_at": datetime.now(timezone.utc).isoformat(),
+           "rolled_back_from": cur["experiment_id"], "replaced": cur["experiment_id"],
+           "last_scratch_at": cur.get("last_scratch_at")}
+    champ_json.write_text(json.dumps(new, indent=2))
+    with open(base / "champion_history.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(new) + "\n")
+    log(f"ROLLED BACK to {prev_id} (was {cur['experiment_id']})")
+
+
 def val_quality(m: dict) -> dict:
     """Validation quality measures of a metrics dict (None when a measure is not available)."""
     return {"signal_val_auc": ((m.get("signal") or {}).get("val") or {}).get("auc"),
@@ -162,6 +202,7 @@ def main() -> None:
     ap.add_argument("--config", default=str(ROOT / "configs/trading/nano.yaml"))
     ap.add_argument("--snapshot", default=None)
     ap.add_argument("--skip-fetch", action="store_true")
+    ap.add_argument("--rollback", action="store_true", help="put the previous champion back and exit")
     ap.add_argument("--no-research", action="store_true", help="skip the self-research step of the night (research_night.py)")
     ap.add_argument("--mt5-label", default=None, help="label of the MT5 account open in the terminal")
     ap.add_argument("--from-scratch", action="store_true", help="also train a model from random weights now")
@@ -175,6 +216,11 @@ def main() -> None:
     champ_dir, champ_json = base / "champion", base / "champion.json"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lock = base / "self_learn.lock"
+    if args.rollback:
+        if lock_is_live(lock):
+            sys.exit(f"A cycle is running ({lock}); roll back after it ends.")
+        rollback(base, print)
+        return
     if lock_is_live(lock):
         sys.exit(f"Another cycle is running ({lock}). Delete the file if it is stale.")
     lock.write_text(f"{stamp} {os.getpid()}")
@@ -384,23 +430,79 @@ def main() -> None:
         eligible = [r for r in results if not r["quality_drop"]]
         best = min(eligible, key=lambda r: r["val_score"]) if eligible else None
         margin = float(sl.get("min_improvement", 0.002))
-        promote = best is not None and (champ_score is None or best["val_score"] < champ_score - margin)
-        if promote:
+        wins = best is not None and (champ_score is None or best["val_score"] < champ_score - margin)
+
+        def crown(rel: str, exp_id: str, val, test, extra: dict) -> None:
             if champ_dir.exists():
                 shutil.rmtree(champ_dir)
-            shutil.copytree(best["release"], champ_dir)
-            new = {"experiment_id": best["experiment_id"], "release": best["release"],
-                   "promoted_at": datetime.now(timezone.utc).isoformat(), "val_score": best["val_score"],
-                   "test_score": best["test_score"],
+            shutil.copytree(rel, champ_dir)
+            new = {"experiment_id": exp_id, "release": rel,
+                   "promoted_at": datetime.now(timezone.utc).isoformat(), "val_score": val, "test_score": test,
                    "replaced": champion and champion.get("experiment_id"), "replaced_score_on_same_data": champ_score,
                    "snapshot": snap.name,
                    "last_scratch_at": (datetime.now(timezone.utc).isoformat() if need_scratch
-                                       else champion.get("last_scratch_at"))}
+                                       else champion.get("last_scratch_at")), **extra}
             champ_json.write_text(json.dumps(new, indent=2))
             with open(base / "champion_history.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(new) + "\n")
+
+        # Independent test before a replacement (Alexander, 02.12.2026): the validation winner only becomes
+        # a CANDIDATE. Its weights are frozen; after `days` days both it and the champion are scored on our
+        # own setups that appeared after the nomination, and it replaces the champion only if it is better
+        # there too. The very first model (no champion to compare with) is taken at once.
+        gate = sl.get("promotion_gate") or {}
+        gated = bool(gate.get("enabled", True)) and champ_score is not None
+        cand_dir, cand_json = base / "candidate", base / "candidate.json"
+        cand = json.loads(cand_json.read_text()) if cand_json.exists() and (cand_dir / "model.safetensors").exists() else None
+        promote = False
+        if cand and gated:
+            fresh = {"champion": {}, "candidate": {}}
+            age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(cand["nominated_at"])).total_seconds() / 86400
+            for who, rel in ((("champion", champ_dir), ("candidate", cand_dir)) if age_days >= float(gate.get("days", 7)) else ()):
+                out = base / f"eval-fresh-{who}-{stamp}.json"
+                try:
+                    run([py, "scripts/eval_trading.py", "--config", args.config, "--release", str(rel), "--snapshot", str(snap),
+                         "--fresh-since", cand["nominated_at"], "--out", str(out)], log)
+                    fresh[who] = json.loads(out.read_text()).get("fresh") or {}
+                except RuntimeError as e:
+                    log(f"fresh-data check of the {who} failed: {e}")
+                out.unlink(missing_ok=True)
+            decision, why = gate_verdict(cand, fresh["champion"], fresh["candidate"], datetime.now(timezone.utc),
+                                         float(gate.get("days", 7)), int(gate.get("min_results", 30)),
+                                         float(gate.get("max_days", 28)))
+            report["candidate"] = {"experiment_id": cand["experiment_id"], "nominated_at": cand["nominated_at"],
+                                   "decision": decision, "reason": why, "fresh": fresh}
+            log(f"candidate {cand['experiment_id']}: {decision} ({why})")
+            if decision != "wait":
+                if decision == "promote":
+                    crown(cand["release"], cand["experiment_id"], cand.get("val_score"), cand.get("test_score"),
+                          {"gate": {"nominated_at": cand["nominated_at"], "reason": why, "fresh": fresh}})
+                    promote = True
+                    log(f"PROMOTED {cand['experiment_id']} after the independent test")
+                with open(base / "candidate_history.jsonl", "a", encoding="utf-8") as f:
+                    f.write(json.dumps({**cand, "decision": decision, "reason": why, "fresh": fresh,
+                                        "decided_at": datetime.now(timezone.utc).isoformat()}) + "\n")
+                shutil.rmtree(cand_dir, ignore_errors=True)
+                cand_json.unlink(missing_ok=True)
+                cand = None
+        if wins and not gated:
+            crown(best["release"], best["experiment_id"], best["val_score"], best["test_score"], {})
+            promote = True
             log(f"PROMOTED {best['experiment_id']} (val {best['val_score']:.4f} vs {champ_score})")
-        else:
+        elif wins and cand is None and not promote:
+            shutil.rmtree(cand_dir, ignore_errors=True)
+            shutil.copytree(best["release"], cand_dir)
+            cand = {"experiment_id": best["experiment_id"], "release": best["release"],
+                    "nominated_at": datetime.now(timezone.utc).isoformat(), "val_score": best["val_score"],
+                    "test_score": best["test_score"], "champion_val_score": champ_score, "snapshot": snap.name}
+            cand_json.write_text(json.dumps(cand, indent=2))
+            report["nominated"] = {"experiment_id": cand["experiment_id"], "nominated_at": cand["nominated_at"],
+                                   "decision": "nominated", "reason": f"val {best['val_score']:.4f} vs {champ_score:.4f}"}
+            log(f"NOMINATED {best['experiment_id']} (val {best['val_score']:.4f} vs {champ_score}): "
+                f"replaces the champion only after the independent test")
+        elif wins and cand is not None:
+            log(f"validation winner {best['experiment_id']} not nominated: candidate {cand['experiment_id']} is still in its test")
+        if not promote:
             if champion and need_scratch:
                 champion["last_scratch_at"] = datetime.now(timezone.utc).isoformat()
                 champ_json.write_text(json.dumps(champion, indent=2))

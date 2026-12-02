@@ -100,6 +100,11 @@ self_learning:           # scripts/self_learn.py (nightly cycle on the laptop)
   min_improvement: 0.002 # challenger must beat the champion's validation score by at least this (test is report-only)
   quality_tolerance: 0.01 # ...and must not lose more than this in validation signal AUC or horizon accuracy
   keep_snapshots: 3      # older data/market/<date>/ folders are deleted
+  promotion_gate:        # independent test before the champion is replaced (decision of 02.12.2026)
+    enabled: true        # the validation winner becomes a candidate with frozen weights
+    days: 7              # ...stays in the shadow this long
+    min_results: 30      # ...and needs this many of our own setups with a result that appeared after its nomination
+    max_days: 28         # still too few results by then: the candidate is dropped
 
 training:
   batch_size: 64
