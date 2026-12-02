@@ -9,6 +9,10 @@ Two heads, trained together:
     (self-supervised from candles alone, so every bar is a training sample)
   - signal head: probability that a scanner signal reaches TP1 before SL
     (supervised by the real outcomes stored with our signals)
+Optional third head (n_outcome > 0, trial since 0.28.0):
+  - outcome head: the whole result of the same trade, as numbers (how far price goes for the
+    trade and against it, how long until the result, how far it goes in the day after).
+    A model without it has exactly the same weights and outputs as before.
 
 No pretrained weights are loaded. The Transformer blocks are the same
 from-scratch blocks as NICS Language (nics.models.text.model.Block).
@@ -35,6 +39,7 @@ class NicsTradingConfig:
     n_heads: int = 4
     max_seq_len: int = 96
     dropout: float = 0.1
+    n_outcome: int = 0  # 0 = no outcome head (the layout of every release before 0.28.0)
 
     def block_config(self) -> NicsTextConfig:
         # Block only reads d_model / n_heads / dropout from this config.
@@ -65,6 +70,13 @@ class NicsTradingModel(nn.Module):
             nn.SiLU(),
             nn.Linear(cfg.d_model, 1),
         )
+        self.outcome_head = None
+        if cfg.n_outcome > 0:
+            self.outcome_head = nn.Sequential(
+                nn.Linear(2 * cfg.d_model, cfg.d_model),
+                nn.SiLU(),
+                nn.Linear(cfg.d_model, cfg.n_outcome),
+            )
         self.apply(self._init_weights)
 
     @staticmethod
@@ -102,3 +114,17 @@ class NicsTradingModel(nn.Module):
         logit = self.signal_head(torch.cat([h, s], dim=-1)).squeeze(-1)
         loss = F.binary_cross_entropy_with_logits(logit, targets.float()) if targets is not None else None
         return logit, loss
+
+    def forward_trade(self, x: torch.Tensor, signal_features: torch.Tensor):
+        """(logit of TP1 before SL, outcome numbers or None) from one pass of the encoder."""
+        z = torch.cat([self.encode(x), F.silu(self.signal_proj(signal_features))], dim=-1)
+        out = self.outcome_head(z) if self.outcome_head is not None else None
+        return self.signal_head(z).squeeze(-1), out
+
+
+def outcome_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Smooth L1 over the outcome numbers that are known (NaN = not known, skipped)."""
+    known = ~torch.isnan(target)
+    if not known.any():
+        return pred.sum() * 0.0
+    return F.smooth_l1_loss(pred[known], target[known])

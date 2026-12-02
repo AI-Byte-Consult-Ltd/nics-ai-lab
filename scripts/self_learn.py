@@ -96,6 +96,27 @@ def run(cmd: list[str], log) -> str:
     return p.stdout
 
 
+def outcome_text(t: dict) -> str:
+    """Short Russian summary of the outcome-head trial for the private dashboard."""
+    names = {"mfe_r": "ход цены в сторону сделки", "mae_r": "ход против сделки", "time_share": "время до результата",
+             "after_best_r": "ход за сутки после выхода"}
+    L = ["Пробная модель, которая учится на полном результате сделки (не только «тейк раньше стопа»). "
+         "Проверка на прошлом, не прогноз. В торговле ничего не меняется."]
+    cs = t.get("champion_val_score")
+    L.append(f"Общая оценка на проверочной части (меньше лучше): пробная {t['val_score']:.4f}"
+             + (f", действующая {cs:.4f}." if cs is not None else ", действующей модели ещё нет."))
+    test = (t.get("outcome") or {}).get("test") or {}
+    rows = [(names[k], test[k]) for k in names if isinstance(test.get(k), dict) and test[k].get("skill") is not None]
+    if rows:
+        L.append("Прогноз результата на свежих неделях против прогноза без знаний (одно среднее число на все сделки):")
+        for name, m in rows:
+            L.append(f"  {name}: ошибка {m['mean_abs_error']:.2f} против {m['no_knowledge_error']:.2f}, "
+                     f"{'лучше' if m['skill'] > 0 else 'не лучше'} на {abs(m['skill']) * 100:.0f} % ({m['n']} сделок)")
+    else:
+        L.append("Для оценки прогноза результата на свежих неделях сделок пока мало.")
+    return "\n".join(L)
+
+
 def val_quality(m: dict) -> dict:
     """Validation quality measures of a metrics dict (None when a measure is not available)."""
     return {"signal_val_auc": ((m.get("signal") or {}).get("val") or {}).get("auc"),
@@ -219,8 +240,11 @@ def main() -> None:
         if champ_score is not None:
             plans.append(("warm", ["--init-from", str(champ_dir), "--max-steps", str(sl.get("finetune_steps", 1500)),
                                    "--lr-scale", str(sl.get("lr_scale", 0.5))]))
+        champ_man = json.loads((champ_dir / "training-manifest.json").read_text(encoding="utf-8")) \
+            if champion and (champ_dir / "training-manifest.json").exists() else {}
+        champ_has_outcomes = bool(champ_man.get("outcome_head"))
         if need_scratch:
-            plans.append(("scratch", []))
+            plans.append(("scratch", ["--outcomes", "on"] if champ_has_outcomes else []))
         # daily trend context (trend_context.py, 0.14.0) as a fair trial: a fresh model WITH the six
         # trend features, judged like every challenger (validation score on the same new data).
         # It replaces the champion only if it is better; then the champion keeps the features.
@@ -240,6 +264,14 @@ def main() -> None:
         champ_has_addons = "kind_method_add_on_winner" in champ_sig
         if ao.get("trial") and not ao.get("enabled") and not champ_has_addons and (need_scratch or not addon_file.exists()):
             plans.append(("addons", ["--add-ons", "on", "--trend-context", "on" if champ_has_trend else "off"]))
+        # the whole result of a trade as a learning target (research program stage 1b, 0.28.0), a trial
+        # in the same way: a fresh model with the outcome head and the champion's features, judged by
+        # the same validation score (which does not contain the new head's own loss).
+        oc = cfg.get("outcomes") or {}
+        outcome_file = base / "shadow" / "outcome_trial_last.json"
+        if oc.get("trial") and not oc.get("enabled") and not champ_has_outcomes and (need_scratch or not outcome_file.exists()):
+            plans.append(("outcomes", ["--outcomes", "on", "--trend-context", "on" if champ_has_trend else "off",
+                                       "--add-ons", "on" if champ_has_addons else "off"]))
         results = []
         for kind, extra in plans:
             exp = f"self-{stamp}-{kind}"
@@ -251,7 +283,8 @@ def main() -> None:
                             "test_score": m["test_score"], **val_quality(m),
                             "signal_test_auc": (m.get("signal") or {}).get("test", {}).get("auc"),
                             "horizon_test_acc": m["horizon"]["test"].get("accuracy"),
-                            "horizon_majority": m["horizon"]["test"].get("majority_baseline")})
+                            "horizon_majority": m["horizon"]["test"].get("majority_baseline"),
+                            **({"outcome": m["outcome"]} if m.get("outcome") else {})})
             log(f"challenger {exp}: val_score {m['val_score']:.4f} (test {m['test_score']:.4f}, report only)")
         report["challengers"] = results
         trial = next((r for r in results if r["kind"] == "trend"), None)
@@ -274,6 +307,21 @@ def main() -> None:
             addon_file.parent.mkdir(parents=True, exist_ok=True)
             addon_file.write_text(json.dumps(report["add_on_trial"], indent=2), encoding="utf-8")
             log(f"add-on trial: val {atrial['val_score']:.4f} vs champion {champ_score} and other challengers {others}")
+
+        otrial = next((r for r in results if r["kind"] == "outcomes"), None)
+        if otrial:
+            others = [r["val_score"] for r in results if r["kind"] != "outcomes"]
+            report["outcome_trial"] = {"val_score": otrial["val_score"], "champion_val_score": champ_score,
+                                       "best_other_challenger": min(others) if others else None,
+                                       "signal_val_auc": otrial.get("signal_val_auc"),
+                                       "signal_test_auc": otrial.get("signal_test_auc"),
+                                       "outcome": otrial.get("outcome"),
+                                       "at": datetime.now(timezone.utc).isoformat()}
+            outcome_file.parent.mkdir(parents=True, exist_ok=True)
+            outcome_file.write_text(json.dumps(report["outcome_trial"], indent=2), encoding="utf-8")
+            (base / "shadow" / "outcome_trial_last.txt").write_text(outcome_text(report["outcome_trial"]) + "\n",
+                                                                    encoding="utf-8")
+            log(f"outcome trial: val {otrial['val_score']:.4f} vs champion {champ_score} and other challengers {others}")
 
         # 4. promote
         # The validation score is a loss: it can improve a little while the model separates good
@@ -366,7 +414,8 @@ def main() -> None:
                 # direction summary + candidate-rules summary go in one text block on the desk
                 texts = [p.read_text(encoding="utf-8", errors="replace").strip()
                          for p in (base / "shadow" / "direction_last.txt", base / "shadow" / "rules_last.txt",
-                                   base / "shadow" / "experience_last.txt")
+                                   base / "shadow" / "experience_last.txt",
+                                   base / "shadow" / "outcome_trial_last.txt")
                          if p.exists()]
                 if texts:
                     push("nics-trading", "direction", report.get("direction_shadow") or {},

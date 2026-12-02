@@ -50,6 +50,7 @@ from nics.common.seed import set_seed  # noqa: E402
 from nics.market import candle_trades  # noqa: E402
 from nics.market import data as market  # noqa: E402
 from nics.market import mirror  # noqa: E402
+from nics.models.trading.model import outcome_loss  # noqa: E402
 from nics.telemetry.events import TelemetryWriter  # noqa: E402
 from nics.training import trading as T  # noqa: E402
 from nics.training.checkpoint import export_release, save_trainer_state, sha256_of  # noqa: E402
@@ -103,6 +104,9 @@ def main() -> None:
     ap.add_argument("--candle-trades", choices=["config", "on", "off"], default="config",
                     help="learn on every candle: a long and a short with the same stop and take "
                          "(candle_trades.py, trial); a warm start keeps its schema")
+    ap.add_argument("--outcomes", choices=["config", "on", "off"], default="config",
+                    help="outcome head: also learn the whole result of every trade (how far price went for and "
+                         "against it, how long, the day after), trial; a warm start keeps the layout of its weights")
     ap.add_argument("--val-from", default=None, help="walk-forward: validation starts here (ISO time, UTC)")
     ap.add_argument("--test-from", default=None, help="walk-forward: test starts here (needs --val-from)")
     ap.add_argument("--test-until", default=None, help="walk-forward: test ends here")
@@ -119,7 +123,10 @@ def main() -> None:
     base_lr = cfg.training.learning_rate * args.lr_scale
     if args.init_from:  # warm start: same features as those weights
         T.lock_schema_from(json.loads((Path(args.init_from) / "training-manifest.json").read_text(encoding="utf-8")))
+        T.use_outcomes(T.release_has_outcomes(Path(args.init_from)))
     else:
+        if args.outcomes != "config":
+            T.use_outcomes(args.outcomes == "on")
         if args.trend_context != "config":
             market.use_trend_context(args.trend_context == "on", lock=True)
         if args.add_ons != "config":
@@ -200,6 +207,7 @@ def main() -> None:
         "seed": cfg.seed, "config": dict(cfg), "parameter_count": model.num_parameters(),
         "init": init, "max_steps": max_steps, "learning_rate": base_lr,
         "bar_features": market.BAR_FEATURES, "signal_features": market.SIGNAL_FEATURES,
+        "outcome_head": T.OUTCOME_NAMES if model.outcome_head is not None else [],
         "dataset": {
             "snapshot": snapshot.name,
             "sha256": {p.name: sha256_of(p) for p in sorted(snapshot.glob("*.csv"))},
@@ -225,6 +233,10 @@ def main() -> None:
     tr_c_own, tr_c_pub = np.flatnonzero(cs["train"] & ~c_pub), np.flatnonzero(cs["train"] & c_pub)
     c_va_rows = np.flatnonzero(subsample(cs["val"], 4000, rng)) if use_candles else np.zeros(0, np.int64)
     c_w = float(cc["loss_weight"])
+    # outcome head (trial): the whole result of the same real setups, next to "take before stop"
+    use_outcomes = model.outcome_head is not None
+    o_w = float((cfg.get("outcomes") or {}).get("loss_weight", 0.5))
+    O_train = torch.from_numpy(T.train_outcomes(S, q1)) if use_outcomes and len(S["y"]) else None
 
     def candle_batch(n):
         if len(tr_c_own) and len(tr_c_pub):
@@ -268,11 +280,13 @@ def main() -> None:
             if use_mirror:
                 flip = rng.random(len(tx)) < 0.5
                 tx, tf = mirror.mirror_windows(tx, flip), mirror.mirror_setup_features(tf, flip)
-            logit, _ = model.forward_signal(torch.from_numpy(tx), torch.from_numpy(tf))
+            logit, o_pred = model.forward_trade(torch.from_numpy(tx), torch.from_numpy(tf))
             ty = torch.from_numpy(ty)
             bce = torch.nn.functional.binary_cross_entropy_with_logits
             if half:
                 loss = loss + cfg.training.signal_loss_weight * bce(logit[:half], ty[:half])
+                if use_outcomes:  # only the real setups have a recorded path; candle trades do not
+                    loss = loss + o_w * outcome_loss(o_pred[:half], O_train[jx])
             loss = loss + c_w * bce(logit[half:], ty[half:])
         elif use_signal:
             if len(tr_s_own) and len(tr_s_pub):
@@ -285,9 +299,12 @@ def main() -> None:
             if use_mirror:
                 flip = rng.random(len(jx)) < 0.5
                 sx, sf = mirror.mirror_windows(sx, flip), mirror.mirror_setup_features(sf, flip)
-            _, sloss = model.forward_signal(torch.from_numpy(sx), torch.from_numpy(sf),
-                                            torch.from_numpy(S["y"][jx].astype(np.int64)))
+            logit, o_pred = model.forward_trade(torch.from_numpy(sx), torch.from_numpy(sf))
+            sloss = torch.nn.functional.binary_cross_entropy_with_logits(
+                logit, torch.from_numpy(S["y"][jx].astype(np.float32)))
             loss = loss + cfg.training.signal_loss_weight * sloss
+            if use_outcomes:
+                loss = loss + o_w * outcome_loss(o_pred, O_train[jx])
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
@@ -330,6 +347,10 @@ def main() -> None:
     S["y"] = S["y"].astype(np.int64)
     metrics = T.final_metrics(model, win, H, S, splits, cfg)
     metrics["label_agreement_with_tracker"] = info["tracker_agreement"]
+    if use_outcomes:  # report only: the champion is still picked by val_score, which does not contain this
+        metrics["outcome"] = {"names": T.OUTCOME_NAMES, "loss_weight": o_w,
+                              "val": T.outcome_metrics(model, win, S, s_tr, s_va, q1),
+                              "test": T.outcome_metrics(model, win, S, s_tr, s_te, q1)}
     if market.candle_trades_on():
         metrics["candle"] = T.candle_metrics(model, win, C, cs, series, cfg, q1, q2, test_until=test_until)
         g = metrics["candle"]["gate"]

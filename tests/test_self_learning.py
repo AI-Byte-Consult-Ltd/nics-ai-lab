@@ -56,6 +56,10 @@ def main() -> None:
         subprocess.run(cmd, check=True)
         first = json.loads((exp / "self_learn_last.json").read_text())
         assert first["promoted"] and first["champion_now"], first
+        # the outcome-head trial ran, was judged by the same validation score and wrote its summary
+        ot = first["outcome_trial"]
+        assert ot["val_score"] > 0 and ot["outcome"]["names"], ot
+        assert "не прогноз" in (exp / "shadow" / "outcome_trial_last.txt").read_text(encoding="utf-8")
         # the every-candle trader trial ran, was judged by its gate and did not touch the champion
         ct = first["candle_trader"]
         assert ct["experiment_id"].endswith("-candles") and isinstance(ct["gate_passed"], bool), ct
