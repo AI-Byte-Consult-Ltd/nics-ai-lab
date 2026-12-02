@@ -145,3 +145,44 @@ def describe(lab_te, Y_te, names: list[str], hand_te=None) -> list[dict]:
                 row["mostly_share"] = round(float((h == top).mean()), 3)
         rows.append(row)
     return rows
+
+
+# Knowledge boundaries (research program, direction 4): how unlike the model's training bars is this bar,
+# and does the forecast get worse where the bar is unfamiliar.
+NOVELTY_BANDS = ["familiar", "less_familiar", "unfamiliar", "unknown"]
+NOVELTY_EDGES = [0.5, 0.9, 0.99]  # shares of training bars that are closer to the rest of training than this
+
+
+def novelty(Z: np.ndarray, ref: np.ndarray, k: int = 10, bs: int = 2000) -> np.ndarray:
+    """Distance from every row of Z to its k-th nearest row of `ref` (summaries of training bars).
+    Large = the model has seen nothing like this bar."""
+    out = np.empty(len(Z))
+    r2 = (ref ** 2).sum(1)
+    for a in range(0, len(Z), bs):
+        z = Z[a:a + bs]
+        d = np.maximum((z ** 2).sum(1, keepdims=True) - 2 * z @ ref.T + r2, 0.0)
+        out[a:a + bs] = np.sqrt(np.partition(d, k - 1, axis=1)[:, k - 1])
+    return out
+
+
+def novelty_bands(nov: np.ndarray, calib: np.ndarray) -> np.ndarray:
+    """Band index (into NOVELTY_BANDS) for every bar. `calib` = novelty of training bars that were NOT
+    in the reference set: the edges are their quantiles, so 'unknown' means further from training
+    than 99 % of training bars themselves."""
+    return np.searchsorted(np.quantile(calib, NOVELTY_EDGES), nov, side="right")
+
+
+def rank_corr(a: np.ndarray, b: np.ndarray) -> float:
+    ra, rb = np.argsort(np.argsort(a)).astype(float), np.argsort(np.argsort(b)).astype(float)
+    if ra.std() == 0 or rb.std() == 0:
+        return 0.0
+    return float(np.corrcoef(ra, rb)[0, 1])
+
+
+def rank_corr_chance(a: np.ndarray, b: np.ndarray, permutations: int = 200, seed: int = 0) -> dict:
+    """Rank correlation with what shuffling gives: p = share of shuffles at least as far from zero."""
+    rng = np.random.default_rng(seed)
+    real = rank_corr(a, b)
+    hits = sum(abs(rank_corr(a, rng.permutation(b))) >= abs(real) for _ in range(permutations))
+    return {"corr": round(real, 4), "p": round((hits + 1) / (permutations + 1), 4), "n": int(len(a))}
+

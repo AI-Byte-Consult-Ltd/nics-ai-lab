@@ -70,6 +70,16 @@ def main() -> None:
     assert len(d) == 4 and abs(sum(r["share"] for r in d) - 1) < 1e-6 and all("mostly" in r for r in d)
     assert d[3]["real"] - d[0]["real"] > 2.5
 
+    # knowledge boundaries: far rows are novel, the bands follow training's own distances, shuffles are not a finding
+    ref, calib = rng.normal(0, 1, (2000, 8)), rng.normal(0, 1, (2000, 8))
+    near, far = rng.normal(0, 1, (500, 8)), rng.normal(6, 1, (500, 8))
+    edges = st.novelty(calib, ref)
+    b_near, b_far = st.novelty_bands(st.novelty(near, ref), edges), st.novelty_bands(st.novelty(far, ref), edges)
+    assert (b_far == 3).all() and 0.35 < (b_near == 0).mean() < 0.65 and (b_near == 3).mean() < 0.05
+    x = rng.normal(0, 1, 800)
+    assert st.rank_corr_chance(x, x + rng.normal(0, 0.5, 800), 100)["p"] < 0.05
+    assert st.rank_corr_chance(x, rng.normal(0, 1, 800), 100)["p"] > 0.05
+
     tmp = Path(tempfile.mkdtemp())
     try:
         make_snapshot(tmp)
@@ -95,6 +105,7 @@ def main() -> None:
         assert len(res["learned_states"]) <= st.PARAMS["k"] and len(res["hand_states"]) >= 3
         txt = (tmp / "out" / "states_last.txt").read_text(encoding="utf-8")
         assert "не прогноз" in txt and "фильтр" not in txt
+        assert "boundaries" in res  # with no forecast head it carries a note, with one the bands
         print(txt)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

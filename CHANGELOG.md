@@ -14,6 +14,23 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.34.0] - 2026-12-02
+
+### Added
+- Knowledge boundaries (research program direction 4), inside the states study (`market/states.py`,
+  `scripts/states_research.py`, so it runs every night with it): novelty of a bar = distance of the
+  model's own summary of it to the summaries of training bars; four bands whose edges are the
+  distances of training bars themselves ("unknown" = further than 99 % of them). On the model's
+  test period, per band: forecast skill against the forecast without knowledge and the share of
+  real moves inside the 10-90 % range. Two rank correlations with a shuffle control: novelty against
+  the excess forecast loss, and the model's own range width against how far its middle forecast was off.
+- First measurement (cloud, public D1 + W1, weights `cloud-forecast-d1`, test from 13.03.2025):
+  familiar 42 % of bars, skill +1.0 %, in range 82 %; less familiar 45 %, +3.1 %, 82 %; unfamiliar
+  12 %, +4.5 %, 79 %; unknown 1 %, +2.4 %, 72 % (should be 80 %). So the forecast does not lose its
+  edge on unfamiliar bars, but its range becomes too narrow on the 1 % furthest from training. The
+  model widens its range where it is further off (rank correlation +0.13 to +0.16, above chance).
+  One model, one period, overlapping bars: a candidate finding.
+
 ## [0.33.0] - 2026-12-02
 
 ### Added
