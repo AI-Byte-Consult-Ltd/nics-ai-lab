@@ -106,11 +106,11 @@ values are optimistic. Nothing here is a forecast.
 | # | Stage | What is built | Where | Done when |
 |---|---|---|---|---|
 | 0 | Hypothesis engine and ledger | this release | `market/discovery.py` | done 02.12 |
-| 1a | Experience with real results | user decisions per signal exported (counts only, no user ids); one record per real trade: result in R, best and worst move, time to result, where price went in the day after the exit, how our systems recorded the close, the shadow forecast made before the result and its error; nightly report | n8n `[41 LAB]` (read-only SELECT), `fetch_market_data.py`, `market/experience.py`, `scripts/experience_report.py`, step 2d of `self_learn.py` | done 02.12 (0.27.0); first numbers on real data after the next nightly cycle |
+| 1a | Experience with real results | user decisions per signal exported (counts only, no user ids); one record per real trade: result in R, best and worst move, time to result, where price went in the day after the exit, how our systems recorded the close, the shadow forecast made before the result and its error; nightly report | n8n `[41 LAB]` (read-only SELECT), `fetch_market_data.py`, `market/experience.py`, `scripts/experience_report.py`, step 2d of `self_learn.py` | done 02.12 (0.27.0). Since 0.30.0 real closes come from the algo-trading accounts (every open and close the EA reports: take, stop, stop-out, other), shown per account and per way of closing in the nightly report; report only, not training. The bot has no other users yet (decision of 02.12). First numbers on real data after the next nightly cycle |
 | 1b | Real results as training targets | optional third head of the model: for every real setup it learns how far price went for the trade and against it, the time to the result and how far price went in the day after (a stopped trade that then reached the target is seen); the day-after number is hidden in training when that day reaches into validation; trial model in the nightly cycle, judged by the unchanged validation score | `models/trading/model.py`, `training/trading.py`, `train_trading.py --outcomes on`, `self_learn.py` | built 02.12 (0.28.0); done when the trial's validation score and its outcome error on fresh weeks are known on real data |
 | 2 | Forecast with uncertainty | optional fourth head: the close after 5 / 15 / 30 bars as three levels (10 / 50 / 90 %) in ATR units, on every timeframe, pinball loss; targets known after the training boundary are hidden; trial model in the nightly cycle; metrics against a forecast without knowledge (the training quantiles of the same timeframe) | `models/trading/model.py`, `training/trading.py`, `train_trading.py --forecast on`, `self_learn.py` | built 02.12 (0.29.0). First measurement, public D1 + W1 only, one run: see below. Done when the same is known on our broker candles (15 min to 4 h) |
-| 3 | States, not candles | states learned from the encoder output (clusters of Z) compared with hand-made ones (trend, range, transition, unstable): do they separate later outcomes on unseen data | new `market/states.py` | states differ in later volatility / direction out of sample |
-| 4 | Self-research every night | discovery for every rule in the registry after the nightly cycle; new event set "where the model was most wrong" from stage 1; ledger on the CEO desk | `self_learn.py`, `discovery.py`, n8n `[42 OPS]` | the desk shows new, confirmed, refuted hypotheses per week |
+| 3 | States, not candles | the model's own summary of a window (encoder output) cut into 6 groups by k-means on its training period, against five hand-made states (range, transition, trend up, trend down, unstable); both judged on the model's test period: how much of the spread of the later move a state removes, against shuffled labels and against the usual behaviour of the instrument itself | `market/states.py`, `scripts/states_research.py` | built 02.12 (0.30.0). First measurement, public D1 + W1, one model, one test period: see below. Done when repeated on broker candles and on a second test period |
+| 4 | Self-research every night | after the nightly cycle: hypotheses for every rule the engine knows (five rule families, D1 + H1 + H4), the ledger with stable ids (first test date, changed verdicts kept), the states study on the champion, summary of the night on the private dashboard: new, confirmed, no longer confirmed, and where the shadow forecasts were most wrong | `scripts/research_night.py`, step 4c of `self_learn.py`, `discovery.py` | built 02.12 (0.30.0); test run on public data: 872 hypotheses, 28 confirmed, chance gives about 3. NOT built: the other 29 rules of the registry are not event sets of the engine yet; "where the model was most wrong" is listed as questions, not yet turned into hypotheses |
 | 5 | Principles library | a hypothesis becomes a principle only when confirmed on at least two rules and two scales or asset groups; principles become model inputs in a trial model that must beat the champion | `market/registry.py`, `docs/rules_registry.md` | first principle with forward evidence, or an honest "none yet" |
 | 6 | Outside the market | the same engine and the stage-2 head on non-financial series (public physical and information series); does what was learned on markets help there against a model trained from zero | new `scripts/transfer_research.py` | a measured yes or no |
 
@@ -129,6 +129,27 @@ narrower than a fixed range. The gain is small, on daily bars only (about +2.7 %
 none), and samples of neighbouring days overlap, so it is not yet evidence of a forecast of
 direction. It is a past test, not a forecast of future results.
 
+First measurement of stage 3 (02.12.2026, same model and data as above: 13 213 test bars from
+13.03.2025 that the model never saw). Share of the spread of the later outcome removed by knowing
+the state (0 % = none); in brackets the stricter test, where the usual behaviour of the instrument
+itself is already known:
+
+| Later outcome | States the model found itself | Hand-made states |
+|---|---|---|
+| size of the move after 5 bars | +2.04 % (+0.28 %) | -0.24 % (-0.76 %) |
+| size of the move after 15 bars | +1.83 % (+2.23 %) | -0.74 % (-0.91 %) |
+| size of the move after 30 bars | +3.00 % (+3.49 %) | -0.85 % (-2.38 %) |
+| the move itself after 15 bars | +2.84 % (+1.29 %) | +0.30 % (-0.02 %) |
+
+All eight numbers of the learned states are above 20 shuffles of the labels; the hand-made ones
+are not (one exception, +0.30 %). The two namings agree on 48 % of bars: every learned state is
+mostly "range" by the hand-made measure, so the model groups windows by something else. Read
+plainly: what the encoder learned carries a little information about what comes next, and five
+states drawn by hand from two measures carry none out of sample. Limits: one model, one test
+period (2025-2026, mostly rising markets, which helps the direction number), daily and weekly
+public bars, neighbouring bars overlap, a share of 2-3 % is small. A candidate, not a proof and
+not a trading rule.
+
 Order of work: 1 and 2 first (they give the model real results and a forecast that can be
 wrong in a measurable way), 4 and 5 run on top of them, 3 and 6 are research with uncertain
 outcome. The candle trader of 0.25.0 is the action model W(Z, A) of this program and still needs
@@ -140,6 +161,16 @@ its first run on real data.
 .\scripts\windows\discovery.bat                  :: channel breakout, D1 + H1 + H4
 .\scripts\windows\discovery.bat --rule all       :: all five rules
 ```
+
+Night of self-research by hand (the nightly cycle runs it itself, `self_learn.py --no-research` skips it):
+
+```bat
+python scripts\research_night.py --snapshot data\market\<date>
+python scripts\states_research.py --snapshot data\market\<date>
+```
+
+Summary of the night: `experiments\trading\nics-trading-nano\shadow\research_last.txt`, states:
+`experiments\research\states_last.txt`.
 
 Result: `experiments\research\discovery_<rule>_last.txt`, ledger
 `experiments\research\hypothesis_ledger.jsonl`. Test: `python tests/test_discovery.py`.

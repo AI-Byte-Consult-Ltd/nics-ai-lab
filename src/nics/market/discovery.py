@@ -330,9 +330,15 @@ def chance_level(masks, conds, r, t, ins, groups: np.ndarray, P: dict, seed: int
             "max_confirmed": int(max(counts)) if counts else 0, "counts": counts}
 
 
+LEDGER_KEY_VERSION = 2
+
+
 def cond_id(rule: str, dataset: str, c: dict) -> str:
-    parts = sorted(f"{p['feature']}:{p['lo']:.4g}:{p['hi']:.4g}" for p in c.get("parts", [c]))
-    return hashlib.sha1(f"{rule}|{dataset}|{'&'.join(parts)}".encode()).hexdigest()[:12]
+    """The same hypothesis keeps its id from night to night: rule, data set (D1 / H1 / H4, without
+    the dates in its label) and the named part of the range of each feature (low / mid / high),
+    not the numeric thresholds, which move a little whenever a day of data is added."""
+    parts = sorted(f"{p['feature']}:{p.get('bucket')}:{'fixed' if p.get('fixed') else ''}" for p in c.get("parts", [c]))
+    return hashlib.sha1(f"{rule}|{(dataset.split() or [''])[0]}|{'&'.join(parts)}".encode()).hexdigest()[:12]
 
 
 def _part_ru(p: dict) -> str:

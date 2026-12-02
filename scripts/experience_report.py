@@ -24,7 +24,7 @@ from nics.common.config import load_config  # noqa: E402
 from nics.market import experience as xp  # noqa: E402
 
 KIND_RU = {"scanner_scheduled": "сканер, авто", "scanner_targeted": "сканер, по запросу", "scanner_scalper": "сканер, скальпер",
-           "shadow": "теневые стратегии", "ea_manual": "ручные через советника", "own_trade": "свои сделки MT5"}
+           "shadow": "теневые стратегии", "algo_account": "счета алготрейдинга", "ea_manual": "ручные через советника", "own_trade": "свои сделки MT5"}
 GROUP_RU = {"metals": "металлы", "oil": "нефть", "crypto": "крипто", "indices": "индексы", "forex": "форекс", "stocks": "акции"}
 MIN_N = 20  # a group smaller than this is not printed: too few trades to say anything
 
@@ -70,6 +70,19 @@ def russian(sm: dict, notes: dict, days: tuple[str, str] | None) -> str:
             L.append(_line(name, b) if b.get("resolved", 0) >= MIN_N else f"  {name}: {b.get('resolved', 0)} с итогом, для вывода мало")
     elif not notes.get("has_decisions"):
         L.append("Решения пользователей: в этой выгрузке их ещё нет.")
+    al = sm.get("algo")
+    if al:
+        how_ru = {"CLOSED_TP": "по тейку", "CLOSED_SL": "по стопу", "CLOSED_SO": "стоп-аут", "CLOSED_OTHER": "вручную"}
+        L.append(f"Счета алготрейдинга, реальные закрытия ({al['all']['n']} позиций): в среднем {_r(al['all']['recorded_r'])} "
+                 f"от риска на позицию, всего {al['all']['total_usd']:+.2f} $.")
+        L += [f"  {how_ru.get(h, h)}: {b['n']}, в среднем {_r(b['recorded_r'])}, всего {b['total_usd']:+.2f} $"
+              for h, b in al["by_close"].items()]
+        L += [f"  счёт {a}: {b['n']} позиций, в среднем {_r(b['recorded_r'])}, всего {b['total_usd']:+.2f} $"
+              for a, b in al["by_account"].items()]
+        hv = al.get("by_hand_vs_plan")
+        if hv and hv["n"] >= MIN_N:
+            L.append(f"  Закрытые вручную ({hv['n']}): получили {_r(hv['closed_by_hand_r'])}; тот же вход без вмешательства "
+                     f"(первое из стопа и тейка) дал бы {_r(hv['plan_r'])}.")
     t = sm.get("tracker")
     if t:
         L.append(f"Сверка: наш учёт и свечи сходятся по знаку результата в {t['same_sign_pct']:.0f} % из {t['n']} сигналов сканера.")
@@ -121,7 +134,7 @@ def main() -> None:
     (shadow / "experience_last.txt").write_text(text + "\n", encoding="utf-8")
     print(text)
     print(json.dumps({"all": sm["all"], "by_kind": sm["by_kind"], "by_group": sm["by_group"], "by_side": sm["by_side"],
-                      "people": sm.get("people"), "tracker": sm.get("tracker"), "model_worst": sm["model_worst"],
+                      "people": sm.get("people"), "algo": sm.get("algo"), "tracker": sm.get("tracker"), "model_worst": sm["model_worst"],
                       "notes": notes}, ensure_ascii=False))
 
 

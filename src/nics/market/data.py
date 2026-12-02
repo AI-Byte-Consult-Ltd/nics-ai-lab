@@ -6,6 +6,7 @@ A snapshot is a directory (data/market/<date>/) written by:
       signals.csv          every NICS scanner signal (all modes, strong and weak)
       signal_events.csv    signal lifecycle (TP/SL/breakeven/time exit events)
       signal_decisions.csv what users decided on each delivered signal (counts, no user ids)
+      algo_events.csv      EA opens and closes on our algo-trading accounts, with the real result in $
       swing_shadow.csv     our shadow swing strategies, trade by trade
       manual_algo.csv      manual signals executed by our EA
       economic_events.csv, journal.csv, instrument_specs.csv

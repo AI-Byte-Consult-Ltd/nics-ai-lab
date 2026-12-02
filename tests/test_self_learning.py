@@ -52,7 +52,7 @@ def main() -> None:
         cfg = tmp / "c.yaml"
         cfg.write_text(text)
         cmd = [sys.executable, str(ROOT / "scripts/self_learn.py"), "--config", str(cfg),
-               "--skip-fetch", "--snapshot", str(snap)]
+               "--skip-fetch", "--no-research", "--snapshot", str(snap)]
         subprocess.run(cmd, check=True)
         first = json.loads((exp / "self_learn_last.json").read_text())
         assert first["promoted"] and first["champion_now"], first

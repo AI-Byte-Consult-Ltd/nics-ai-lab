@@ -59,6 +59,11 @@ TABLES = {
     # what users decided on each delivered signal: counts per signal, no user ids (0.27.0)
     "signal_decisions": ("signal_decisions.csv", [
         "signal_id", "deliveries", "sent", "accepted", "declined", "expired", "pending", "first_accept_at"]),
+    # EA events of our algo-trading accounts: every open (entry, stop, take, lot, risk in $) and every
+    # close (how: take / stop / stop-out / by hand, close price in `entry`, result in $ in `risk_amount`) (0.30.0)
+    "algo_events": ("algo_events.csv", [
+        "id", "mt5_login", "decision", "symbol", "direction", "lot", "entry", "stop_loss", "tp1", "risk_amount",
+        "signal_id", "received_at"]),
     "swing_shadow": ("swing_shadow.csv", [
         "id", "strategy", "symbol", "direction", "signal_bar_time", "signal_close", "day_atr", "stop_loss",
         "entry_time", "entry_price", "risk", "take_profit", "spread", "cost_r", "status", "bars_held",
@@ -74,6 +79,9 @@ TABLES = {
         "symbol", "broker_symbol", "market_group", "contract_size", "tick_size", "tick_value", "volume_min",
         "volume_step", "profit_currency"]),
 }
+# Tables added after the first laptops were set up: if the export does not serve one yet (or fails
+# on it), the snapshot gets an empty file and the nightly cycle goes on.
+OPTIONAL = {"signal_decisions", "algo_events"}
 CANDLE_COLS = ["source", "symbol", "interval", "candle_time", "open", "high", "low", "close", "volume", "bid", "ask"]
 
 
@@ -146,7 +154,13 @@ def main() -> None:
     tables = TABLES if args.tables == "all" else {
         m: v for m, v in TABLES.items() if m in {t.strip() for t in args.tables.split(",")}}
     for mode, (name, cols) in tables.items():
-        rows = fetch(url, key, {"mode": mode, "days": args.days}).get("rows") or []
+        try:
+            rows = fetch(url, key, {"mode": mode, "days": args.days}).get("rows") or []
+        except Exception as e:  # noqa: BLE001
+            if mode not in OPTIONAL:
+                raise
+            print(f"{mode:16s} not available ({type(e).__name__}): empty file written")
+            rows = []
         with open(out / name, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
             w.writeheader()

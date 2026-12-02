@@ -99,13 +99,21 @@ def update_ledger(path: Path, studies: list[dict], version: str) -> int:
         for ln in path.read_text(encoding="utf-8").splitlines():
             if ln.strip():
                 row = json.loads(ln)
-                old[row["id"]] = row
+                if row.get("key") == dz.LEDGER_KEY_VERSION:  # ids of older runs changed every day: retested below
+                    old[row["id"]] = row
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     for s in studies:
         for h in s["hypotheses"]:
-            old[h["id"]] = {"id": h["id"], "rule": h["rule"], "dataset": h["dataset"], "statement": h["statement"],
-                            "verdict": h["verdict"], "in": h["in"], "out": h["out"], "p": h.get("p"),
-                            "tested": today, "lab_version": version}
+            prev = old.get(h["id"]) or {}
+            row = {"id": h["id"], "rule": h["rule"], "dataset": h["dataset"], "statement": h["statement"],
+                   "verdict": h["verdict"], "in": h["in"], "out": h["out"], "p": h.get("p"),
+                   "tested": today, "lab_version": version, "key": dz.LEDGER_KEY_VERSION,
+                   "first_tested": prev.get("first_tested") or prev.get("tested") or today}
+            if prev and prev.get("verdict") != h["verdict"]:  # the verdict moved since the last run: keep the trace
+                row["previous_verdict"], row["verdict_changed"] = prev.get("verdict"), today
+            elif prev.get("verdict_changed"):
+                row["previous_verdict"], row["verdict_changed"] = prev.get("previous_verdict"), prev["verdict_changed"]
+            old[h["id"]] = row
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in old.values()) + "\n", encoding="utf-8")
     return len(old)
