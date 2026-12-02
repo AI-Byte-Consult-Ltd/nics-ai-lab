@@ -33,8 +33,41 @@ def check_quality_guard() -> None:
         {"signal_val_auc": None, "horizon_val_acc": 0.4}
 
 
+def check_gate_and_rollback() -> None:
+    """The champion is replaced only after the independent test; the previous one can be put back."""
+    from datetime import datetime, timedelta, timezone
+    from self_learn import gate_verdict, rollback
+    now = datetime.now(timezone.utc)
+    young = {"nominated_at": (now - timedelta(days=2)).isoformat()}
+    old = {"nominated_at": (now - timedelta(days=8)).isoformat()}
+    stale = {"nominated_at": (now - timedelta(days=30)).isoformat()}
+    good, bad, few = {"n": 80, "bce": 0.60}, {"n": 80, "bce": 0.66}, {"n": 5, "bce": 0.1}
+    assert gate_verdict(young, bad, good, now, 7, 30, 28)[0] == "wait"      # better, but too early
+    assert gate_verdict(old, bad, good, now, 7, 30, 28)[0] == "promote"
+    assert gate_verdict(old, good, bad, now, 7, 30, 28)[0] == "drop"        # worse on fresh data
+    assert gate_verdict(old, good, good, now, 7, 30, 28)[0] == "drop"       # equal is not better
+    assert gate_verdict(old, bad, few, now, 7, 30, 28)[0] == "wait"         # too few fresh results
+    assert gate_verdict(stale, bad, few, now, 7, 30, 28)[0] == "drop"
+    assert gate_verdict(old, {}, {}, now, 7, 30, 28)[0] == "wait"
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        for name in ("a", "b"):
+            (tmp / name / "release").mkdir(parents=True)
+            (tmp / name / "release" / "model.safetensors").write_text(name)
+        shutil.copytree(tmp / "b" / "release", tmp / "champion")
+        (tmp / "champion.json").write_text(json.dumps({"experiment_id": "b", "replaced": "a"}))
+        rollback(tmp, lambda m: None)
+        assert (tmp / "champion" / "model.safetensors").read_text() == "a"
+        now_c = json.loads((tmp / "champion.json").read_text())
+        assert now_c["experiment_id"] == "a" and now_c["rolled_back_from"] == "b"
+        assert len((tmp / "champion_history.jsonl").read_text().splitlines()) == 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> None:
     check_quality_guard()
+    check_gate_and_rollback()
     tmp = Path(tempfile.mkdtemp())
     try:
         snap = tmp / "snap"
@@ -76,8 +109,22 @@ def main() -> None:
             w.writerow(["signal_id", "p_tp1", "scored_at"])
             for sid in ids:
                 w.writerow([sid, 0.5, "2025-12-31T00:00:00+00:00"])
+        # a candidate "nominated long ago" with the champion's own weights: the independent test runs on fresh
+        # setups, finds it not better and drops it; the champion stays
+        shutil.copytree(exp / "champion", exp / "candidate")
+        (exp / "candidate.json").write_text(json.dumps({"experiment_id": "twin", "release": str(exp / "champion"),
+                                                        "nominated_at": "2000-01-01T00:00:00+00:00"}))
         subprocess.run(cmd, check=True)
         second = json.loads((exp / "self_learn_last.json").read_text())
+        cd = second["candidate"]
+        assert cd["decision"] == "drop" and cd["fresh"]["champion"]["n"] >= 30, cd
+        assert cd["fresh"]["champion"]["bce"] == cd["fresh"]["candidate"]["bce"], cd
+        assert second["champion_now"] == first["champion_now"] and not second["promoted"], second
+        assert "twin" in (exp / "candidate_history.jsonl").read_text()
+        if "nominated" in second:  # a validation winner of this night waits as the next candidate, not promoted
+            assert json.loads((exp / "candidate.json").read_text())["experiment_id"] == second["nominated"]["experiment_id"]
+        else:
+            assert not (exp / "candidate.json").exists()
         assert any(c["kind"] == "warm" for c in second["challengers"]), second
         assert second["champion"]["forward_shadow"]["n"] > 0, second["champion"]
         print("SELF-LEARNING SMOKE TEST PASSED (synthetic data, results meaningless)")

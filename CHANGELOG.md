@@ -14,6 +14,20 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.31.0] - 2026-12-02
+
+### Changed
+- Nightly cycle: the champion is no longer replaced on the validation score alone (decision of
+  02.12.2026). The validation winner becomes a candidate with frozen weights
+  (`candidate/`, `candidate.json`). After 7 days both the candidate and the champion are scored on
+  our own setups that appeared after the nomination (`eval_trading.py --fresh-since`); the
+  candidate replaces the champion only if it is better there too, otherwise it is dropped. Every
+  decision is kept in `candidate_history.jsonl`. Config block `self_learning.promotion_gate`.
+  The very first model, when there is no champion to compare with, is still taken at once.
+
+### Added
+- `self_learn.py --rollback`: puts the previous champion back from its kept release folder.
+
 ## [0.30.0] - 2026-12-02
 
 ### Added

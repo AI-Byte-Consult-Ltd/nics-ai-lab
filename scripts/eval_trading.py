@@ -54,8 +54,21 @@ def forward_report(pred_path: Path, S: dict, threshold) -> dict:
     return out
 
 
+def fresh_report(model, win, S: dict, since: float) -> dict:
+    """Setups on our own (not public) data that appeared at or after `since`, with a known result.
+    For frozen weights nominated at `since` this is data they have never been taught or chosen on:
+    the independent test before a candidate may replace the champion (self_learn.py)."""
+    mask = (S["t0"] >= since) & (S["y"] >= 0) & ~np.asarray(S["public"], dtype=bool)
+    if not mask.any():
+        return {"n": 0, "since": T.iso(since)}
+    out = T.signal_metrics(S["y"][mask].astype(np.float64), T.predict_signal(model, win, S, mask))
+    out["since"] = T.iso(since)
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--fresh-since", default=None, help="ISO time: also report setups that appeared at or after it")
     ap.add_argument("--config", required=True)
     ap.add_argument("--release", required=True)
     ap.add_argument("--snapshot", required=True)
@@ -77,6 +90,8 @@ def main() -> None:
         thr = (json.loads((Path(args.release) / "metrics.json").read_text()).get("signal") or {}).get(
             "threshold_from_val") if (Path(args.release) / "metrics.json").exists() else None
         m["forward_shadow"] = forward_report(Path(args.predictions), S, thr)
+    if args.fresh_since:
+        m["fresh"] = fresh_report(model, win, S, datetime.fromisoformat(args.fresh_since).timestamp())
     text = json.dumps(m, indent=2)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
