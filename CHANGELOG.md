@@ -14,6 +14,32 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.29.0] - 2026-12-02
+
+### Added
+- Forecast head (trial): the model can forecast where the close will be after 5, 15 and 30 bars
+  as three quantile levels (10 / 50 / 90 %) in ATR units, on every timeframe. Optional fourth
+  head of `NicsTradingModel` (`n_forecast`, off by default), `pinball_loss`, targets and metrics
+  in `training/trading.py` (`forecast_targets`, `forecast_metrics`: share of real moves inside
+  the range and pinball loss against the training quantiles of the same timeframe).
+  `train_trading.py --forecast on|off|config`, config block `forecast`. Targets that become
+  known after the training boundary are hidden in training; validation counts only targets known
+  before the test starts. The head takes part in choosing the best training step; `val_score` in
+  `metrics.json` is unchanged and stays comparable with the champion.
+- `self_learn.py`: forecast trial next to the other trials, summary in
+  `shadow/forecast_trial_last.json` and `.txt` (the text goes to the private dashboard).
+  Test `tests/test_forecast_head.py`.
+
+### Measured
+- Public daily and weekly history only (one run, one seed, test from 13.03.2025): the 10-90 %
+  range held 81 / 80 / 82 % of real moves at 5 / 15 / 30 bars; pinball loss 2.2-2.6 % below the
+  forecast without knowledge. Small, daily bars only, not evidence of a direction forecast.
+  Not measured on our broker candles yet. Table in `docs/research_program_2026-12-02.md`.
+
+### Compatibility
+- A model without the head has the same weights layout and outputs as before; existing releases
+  load unchanged. `load_release` and a warm start follow the layout of the weights.
+
 ## [0.28.0] - 2026-12-02
 
 ### Added

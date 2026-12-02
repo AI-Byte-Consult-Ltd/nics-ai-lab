@@ -50,7 +50,7 @@ from nics.common.seed import set_seed  # noqa: E402
 from nics.market import candle_trades  # noqa: E402
 from nics.market import data as market  # noqa: E402
 from nics.market import mirror  # noqa: E402
-from nics.models.trading.model import outcome_loss  # noqa: E402
+from nics.models.trading.model import outcome_loss, pinball_loss  # noqa: E402
 from nics.telemetry.events import TelemetryWriter  # noqa: E402
 from nics.training import trading as T  # noqa: E402
 from nics.training.checkpoint import export_release, save_trainer_state, sha256_of  # noqa: E402
@@ -107,6 +107,9 @@ def main() -> None:
     ap.add_argument("--outcomes", choices=["config", "on", "off"], default="config",
                     help="outcome head: also learn the whole result of every trade (how far price went for and "
                          "against it, how long, the day after), trial; a warm start keeps the layout of its weights")
+    ap.add_argument("--forecast", choices=["config", "on", "off"], default="config",
+                    help="forecast head: the move after 5 / 15 / 30 bars as a range (10 / 50 / 90 % levels), trial; "
+                         "a warm start keeps the layout of its weights")
     ap.add_argument("--val-from", default=None, help="walk-forward: validation starts here (ISO time, UTC)")
     ap.add_argument("--test-from", default=None, help="walk-forward: test starts here (needs --val-from)")
     ap.add_argument("--test-until", default=None, help="walk-forward: test ends here")
@@ -124,7 +127,10 @@ def main() -> None:
     if args.init_from:  # warm start: same features as those weights
         T.lock_schema_from(json.loads((Path(args.init_from) / "training-manifest.json").read_text(encoding="utf-8")))
         T.use_outcomes(T.release_has_outcomes(Path(args.init_from)))
+        T.use_forecast(T.release_has_forecast(Path(args.init_from)))
     else:
+        if args.forecast != "config":
+            T.use_forecast(args.forecast == "on")
         if args.outcomes != "config":
             T.use_outcomes(args.outcomes == "on")
         if args.trend_context != "config":
@@ -208,6 +214,8 @@ def main() -> None:
         "init": init, "max_steps": max_steps, "learning_rate": base_lr,
         "bar_features": market.BAR_FEATURES, "signal_features": market.SIGNAL_FEATURES,
         "outcome_head": T.OUTCOME_NAMES if model.outcome_head is not None else [],
+        "forecast_head": ({"horizons_bars": T.FORECAST_HORIZONS, "quantiles": T.FORECAST_QUANTILES}
+                          if model.forecast_head is not None else {}),
         "dataset": {
             "snapshot": snapshot.name,
             "sha256": {p.name: sha256_of(p) for p in sorted(snapshot.glob("*.csv"))},
@@ -233,6 +241,12 @@ def main() -> None:
     tr_c_own, tr_c_pub = np.flatnonzero(cs["train"] & ~c_pub), np.flatnonzero(cs["train"] & c_pub)
     c_va_rows = np.flatnonzero(subsample(cs["val"], 4000, rng)) if use_candles else np.zeros(0, np.int64)
     c_w = float(cc["loss_weight"])
+    # forecast head (trial): the move after several numbers of bars as quantile levels, on every horizon sample
+    use_fc = model.forecast_head is not None
+    f_w = float((cfg.get("forecast") or {}).get("loss_weight", 1.0))
+    F_train = T.train_forecast(H, q1) if use_fc else None
+    f_q = torch.tensor(T.FORECAST_QUANTILES, dtype=torch.float32)
+    f_va_rows = np.flatnonzero(subsample(h_va, 4000, rng)) if use_fc else np.zeros(0, np.int64)
     # outcome head (trial): the whole result of the same real setups, next to "take before stop"
     use_outcomes = model.outcome_head is not None
     o_w = float((cfg.get("outcomes") or {}).get("loss_weight", 0.5))
@@ -258,7 +272,14 @@ def main() -> None:
         if use_mirror:  # every sample as it is or upside down, with equal probability
             flip = rng.random(len(ix)) < 0.5
             hx, hy = mirror.mirror_windows(hx, flip), mirror.mirror_horizon(hy, flip)
-        _, loss = model.forward_horizon(torch.from_numpy(hx), torch.from_numpy(hy))
+        h_logits, f_pred = model.forward_bar(torch.from_numpy(hx))
+        loss = torch.nn.functional.cross_entropy(h_logits, torch.from_numpy(hy))
+        if use_fc:
+            fy = F_train[ix]
+            if use_mirror:  # upside down, the move changes its sign
+                fy = np.where(flip[:, None], -fy, fy)
+            loss = loss + f_w * pinball_loss(f_pred.view(len(ix), len(T.FORECAST_HORIZONS), len(T.FORECAST_QUANTILES)),
+                                             torch.from_numpy(fy), f_q)
         if use_candles:
             # one pass of the trade head: half real setups (scanner, shadow, own trades, methods),
             # half candle trades; each half has its own loss, so neither drowns the other
@@ -320,10 +341,14 @@ def main() -> None:
                 cv = T.signal_metrics(C["y"][c_va_rows].astype(np.int64),
                                       T.predict_candles(model, win, C, c_va_rows, symmetric=False))
                 val_score += c_w * cv["bce"]
+            fv = T.forecast_val_loss(model, win, H, f_va_rows, q2) if use_fc else None
+            if fv is not None:  # the forecast head also decides which step is the best one (the final
+                val_score += f_w * fv  # val_score in metrics.json stays the usual one, comparable with the champion)
             print(f"step {step:5d} | train {loss.item():.4f} | val_h_loss {hv.get('loss', float('nan')):.4f} "
                   f"acc {hv.get('accuracy', float('nan')):.3f} (majority {hv.get('majority_baseline')}) "
                   f"| val_signal auc {sv.get('auc')} n {sv.get('n')} "
                   + (f"| val_candle auc {cv.get('auc')} n {cv.get('n')} " if len(c_va_rows) else "")
+                  + (f"| val_forecast {fv:.4f} " if fv is not None else "")
                   + f"| {time.time() - t0:.0f}s")
             tel.emit("training_metric", model_id=cfg.model_id, experiment_id=exp_id, step=step,
                      train_loss=round(loss.item(), 4), validation_loss=round(val_score, 4),
@@ -347,6 +372,12 @@ def main() -> None:
     S["y"] = S["y"].astype(np.int64)
     metrics = T.final_metrics(model, win, H, S, splits, cfg)
     metrics["label_agreement_with_tracker"] = info["tracker_agreement"]
+    if use_fc:  # report only, like the outcome head
+        metrics["forecast"] = {"horizons_bars": T.FORECAST_HORIZONS, "quantiles": T.FORECAST_QUANTILES,
+                               "unit": "ATR of the last closed bar", "loss_weight": f_w,
+                               "val": T.forecast_metrics(model, win, H, h_tr, h_va, q1, until=q2),
+                               "test": T.forecast_metrics(model, win, H, h_tr, h_te, q1),
+                               "test_broker_only": T.forecast_metrics(model, win, H, h_tr, h_te & own, q1)}
     if use_outcomes:  # report only: the champion is still picked by val_score, which does not contain this
         metrics["outcome"] = {"names": T.OUTCOME_NAMES, "loss_weight": o_w,
                               "val": T.outcome_metrics(model, win, S, s_tr, s_va, q1),

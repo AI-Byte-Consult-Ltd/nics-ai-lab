@@ -89,6 +89,125 @@ def outcome_targets(s, k0: int, st: dict, max_bars: int, known: tuple | None = N
     return [min(o["mfe_r"], OUTCOME_CAP), min(o["mae_r"], OUTCOME_CAP), o["bars_to_result"] / max_bars, after], ta
 
 
+# Forecast with uncertainty (research program stage 2, trial since 0.29.0): the move of the close
+# after FORECAST_HORIZONS bars, in ATR of the last closed bar, as FORECAST_QUANTILES levels.
+FORECAST_HORIZONS = [5, 15, 30]
+FORECAST_QUANTILES = [0.1, 0.5, 0.9]
+FORECAST_CAP = 20.0  # ATR; a broken tick must not dominate the loss
+_FORECAST = {"on": None}  # None = follow the config
+
+
+def use_forecast(on: bool | None) -> None:
+    _FORECAST["on"] = on
+
+
+def forecast_on(cfg) -> bool:
+    if _FORECAST["on"] is not None:
+        return bool(_FORECAST["on"])
+    return bool((cfg.get("forecast") or {}).get("enabled", False))
+
+
+def forecast_targets(s, idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For bars idx of one series: (moves after each horizon in ATR, time each became known).
+    A horizon that runs past the end of the data is NaN / inf."""
+    y = np.full((len(idx), len(FORECAST_HORIZONS)), np.nan, dtype=np.float32)
+    t = np.full((len(idx), len(FORECAST_HORIZONS)), np.inf)
+    for j, h in enumerate(FORECAST_HORIZONS):
+        ok = idx + h < len(s.c)
+        k = idx[ok]
+        y[ok, j] = np.clip((s.c[k + h] - s.c[k]) / s.atr[k], -FORECAST_CAP, FORECAST_CAP)
+        t[ok, j] = s.t[k + h] + s.bar_seconds
+    return y, t
+
+
+def train_forecast(H, q1: float) -> np.ndarray:
+    """Forecast targets a model may learn from when training ends at q1 (later ones are hidden)."""
+    y = H["fy"].copy()
+    y[H["ft"] >= q1] = np.nan
+    return y
+
+
+@torch.no_grad()
+def predict_forecast(model, win, H, rows: np.ndarray, bs=512) -> np.ndarray:
+    """(rows, horizons, quantiles), quantile levels sorted so that they never cross."""
+    model.eval()
+    out = []
+    for k in range(0, len(rows), bs):
+        r = rows[k:k + bs]
+        q = model.forward_bar(torch.from_numpy(win(H["sid"][r], H["end"][r])))[1]
+        out.append(torch.sort(q.view(len(r), len(FORECAST_HORIZONS), len(FORECAST_QUANTILES)), dim=-1).values.numpy())
+    model.train()
+    return np.concatenate(out) if out else np.zeros((0, len(FORECAST_HORIZONS), len(FORECAST_QUANTILES)), dtype=np.float32)
+
+
+def forecast_val_loss(model, win, H, rows: np.ndarray, until: float) -> float | None:
+    """Mean pinball loss on validation rows, only targets known before `until` (the test start)."""
+    if len(rows) == 0:
+        return None
+    pred, true = predict_forecast(model, win, H, rows), H["fy"][rows].copy()
+    true[H["ft"][rows] >= until] = np.nan
+    ok = ~np.isnan(true)
+    if not ok.any():
+        return None
+    q = np.array(FORECAST_QUANTILES)
+    d = true[..., None] - pred
+    return float(np.maximum(q * d, (q - 1) * d)[ok].mean())
+
+
+def _pinball(pred: np.ndarray, y: np.ndarray) -> float:
+    q = np.array(FORECAST_QUANTILES)
+    d = y[:, None] - pred
+    return float(np.maximum(q * d, (q - 1) * d).mean())
+
+
+def forecast_metrics(model, win, H, h_tr, mask, q1: float, until: float | None = None, cap: int = 30000, seed: int = 0) -> dict:
+    """The forecast on `mask` against a forecast without knowledge (the same three levels for
+    every bar of a timeframe: the quantiles of the training moves of that timeframe).
+    skill > 0 = lower pinball loss than that; in_band = share of real moves between the lowest and
+    the highest level (the honest value is the distance between those two quantile levels).
+    until: only targets known before this time count (validation must not look into the test)."""
+    if model.forecast_head is None or not mask.any():
+        return {"n": 0}
+    rows = np.flatnonzero(mask)
+    if len(rows) > cap:
+        rows = np.sort(np.random.default_rng(seed).choice(rows, cap, replace=False))
+    pred, true, iv = predict_forecast(model, win, H, rows), H["fy"][rows].copy(), H["iv"][rows]
+    if until is not None:
+        true[H["ft"][rows] >= until] = np.nan
+    ytr, ivtr = train_forecast(H, q1)[h_tr], H["iv"][h_tr]
+    want = FORECAST_QUANTILES[-1] - FORECAST_QUANTILES[0]
+    out = {"n": int(len(rows)), "quantiles": FORECAST_QUANTILES, "band_should_hold": round(want, 2), "by_horizon": {}}
+
+    def measure(sel, j):
+        """(pinball model, pinball no knowledge, in band model, in band no knowledge, n) or None."""
+        pm, pn, bm, bn, n = 0.0, 0.0, 0.0, 0.0, 0
+        for v in np.unique(iv[sel]):
+            ok = sel & (iv == v) & ~np.isnan(true[:, j])
+            ref = ytr[ivtr == v, j]
+            ref = ref[~np.isnan(ref)]
+            if ok.sum() == 0 or len(ref) < 100:
+                continue
+            naive = np.quantile(ref, FORECAST_QUANTILES)
+            y, p, k = true[ok, j], pred[ok, j], int(ok.sum())
+            pm += _pinball(p, y) * k; pn += _pinball(np.broadcast_to(naive, p.shape), y) * k
+            bm += float(((y >= p[:, 0]) & (y <= p[:, -1])).sum()); bn += float(((y >= naive[0]) & (y <= naive[-1])).sum())
+            n += k
+        if n < 50:
+            return None
+        return {"n": n, "pinball": round(pm / n, 4), "no_knowledge_pinball": round(pn / n, 4),
+                "skill": round(1 - pm / pn, 4) if pn > 0 else None,
+                "in_band": round(bm / n, 4), "no_knowledge_in_band": round(bn / n, 4)}
+
+    everything = np.ones(len(rows), bool)
+    for j, h in enumerate(FORECAST_HORIZONS):
+        m = measure(everything, j)
+        if m:
+            m["by_timeframe"] = {market.INTERVALS[int(v)]: x for v in np.unique(iv)
+                                 if (x := measure(iv == v, j)) is not None}
+            out["by_horizon"][str(h)] = m
+    return out
+
+
 def setup_features(st: dict, s, i: int, room: np.ndarray) -> list[float]:
     a = s.atr[i]
     risk = abs(st["entry"] - st["sl"])
@@ -127,7 +246,7 @@ def build_samples(cfg, snapshot: Path, use_public: bool, label_setups: bool = Tr
         trend_context.prepare(series + extra, save_to=save_to)
     first_ok = d.window - 1 + market.WARMUP  # every feature is ready from here
 
-    H = {k: [] for k in ("sid", "end", "y", "t0", "t1", "iv", "public")}
+    H = {k: [] for k in ("sid", "end", "y", "t0", "t1", "iv", "public", "fy", "ft")}
     inventory = {}
     for k, s in enumerate(series):
         f, a = market.bar_features(s)
@@ -146,6 +265,8 @@ def build_samples(cfg, snapshot: Path, use_public: bool, label_setups: bool = Tr
         H["t0"].append(s.t[idx] + bs); H["t1"].append(s.t[idx + hz] + bs)
         H["iv"].append(np.full(len(idx), market.INTERVALS.index(s.interval)))
         H["public"].append(np.full(len(idx), s.public))
+        fy, ft = forecast_targets(s, idx)
+        H["fy"].append(fy); H["ft"].append(ft)
         inventory[s.key]["horizon_samples"] = int(len(idx))
     H = {k: np.concatenate(v) if v else np.array([]) for k, v in H.items()}
 
@@ -471,7 +592,13 @@ def new_model(cfg) -> NicsTradingModel:
         n_features=len(market.BAR_FEATURES), n_signal_features=len(market.SIGNAL_FEATURES),
         d_model=cfg.model.d_model, n_layers=cfg.model.n_layers, n_heads=cfg.model.n_heads,
         max_seq_len=cfg.data.window, dropout=cfg.model.dropout,
-        n_outcome=len(OUTCOME_NAMES) if outcomes_on(cfg) else 0))
+        n_outcome=len(OUTCOME_NAMES) if outcomes_on(cfg) else 0,
+        n_forecast=len(FORECAST_HORIZONS) * len(FORECAST_QUANTILES) if forecast_on(cfg) else 0))
+
+
+def release_has_forecast(release_dir: Path) -> bool:
+    """True when these weights carry the forecast head (releases before 0.29.0 never do)."""
+    return any(k.startswith("forecast_head.") for k in load_file(str(Path(release_dir) / "model.safetensors")))
 
 
 def release_has_outcomes(release_dir: Path) -> bool:
@@ -499,6 +626,7 @@ def load_release(release_dir: Path, cfg) -> tuple[NicsTradingModel, dict]:
         raise ValueError("feature schema of these weights differs from the current code; retrain from scratch")
     weights = load_file(str(release_dir / "model.safetensors"))
     use_outcomes(any(k.startswith("outcome_head.") for k in weights))  # the layout these weights were trained with
+    use_forecast(any(k.startswith("forecast_head.") for k in weights))
     model = new_model(cfg)
     model.load_state_dict(weights)
     model.eval()

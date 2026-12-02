@@ -60,6 +60,9 @@ def main() -> None:
         ot = first["outcome_trial"]
         assert ot["val_score"] > 0 and ot["outcome"]["names"], ot
         assert "не прогноз" in (exp / "shadow" / "outcome_trial_last.txt").read_text(encoding="utf-8")
+        ft = first["forecast_trial"]
+        assert ft["val_score"] > 0 and ft["forecast"]["horizons_bars"] == [5, 15, 30], ft
+        assert (exp / "shadow" / "forecast_trial_last.txt").exists()
         # the every-candle trader trial ran, was judged by its gate and did not touch the champion
         ct = first["candle_trader"]
         assert ct["experiment_id"].endswith("-candles") and isinstance(ct["gate_passed"], bool), ct

@@ -82,6 +82,13 @@ outcomes:                # the whole result of a trade as a learning target (res
                          # it becomes champion only if its validation score on "take before stop" is better
   loss_weight: 0.5
 
+forecast:                # forecast with uncertainty (research program stage 2, 02.12.2026)
+  enabled: false         # fourth head: where the close will be after 5, 15 and 30 bars, as three levels
+                         # (10 %, 50 %, 90 %) in ATR units, on every timeframe; a range instead of one class
+  trial: true            # self_learn trains one extra fresh model WITH it (first night, then on scratch nights);
+                         # it becomes champion only if its usual validation score is better
+  loss_weight: 1.0
+
 self_learning:           # scripts/self_learn.py (nightly cycle on the laptop)
   finetune_steps: 1500   # warm-start from the champion with this many steps
   lr_scale: 0.5          # half the learning rate when fine-tuning

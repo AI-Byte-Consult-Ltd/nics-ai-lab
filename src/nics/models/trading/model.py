@@ -13,6 +13,10 @@ Optional third head (n_outcome > 0, trial since 0.28.0):
   - outcome head: the whole result of the same trade, as numbers (how far price goes for the
     trade and against it, how long until the result, how far it goes in the day after).
     A model without it has exactly the same weights and outputs as before.
+Optional fourth head (n_forecast > 0, trial since 0.29.0):
+  - forecast head: where price will be after several numbers of bars, as quantiles (for
+    example the 10 %, 50 % and 90 % levels after 5, 15 and 30 bars), in ATR units. A range
+    with a stated uncertainty instead of one class; trained with the pinball loss.
 
 No pretrained weights are loaded. The Transformer blocks are the same
 from-scratch blocks as NICS Language (nics.models.text.model.Block).
@@ -40,6 +44,7 @@ class NicsTradingConfig:
     max_seq_len: int = 96
     dropout: float = 0.1
     n_outcome: int = 0  # 0 = no outcome head (the layout of every release before 0.28.0)
+    n_forecast: int = 0  # 0 = no forecast head; else horizons x quantiles numbers
 
     def block_config(self) -> NicsTextConfig:
         # Block only reads d_model / n_heads / dropout from this config.
@@ -77,6 +82,7 @@ class NicsTradingModel(nn.Module):
                 nn.SiLU(),
                 nn.Linear(cfg.d_model, cfg.n_outcome),
             )
+        self.forecast_head = nn.Linear(cfg.d_model, cfg.n_forecast) if cfg.n_forecast > 0 else None
         self.apply(self._init_weights)
 
     @staticmethod
@@ -106,6 +112,11 @@ class NicsTradingModel(nn.Module):
         loss = F.cross_entropy(logits, targets) if targets is not None else None
         return logits, loss
 
+    def forward_bar(self, x: torch.Tensor):
+        """(horizon logits, forecast numbers or None) from one pass of the encoder."""
+        h = self.encode(x)
+        return self.horizon_head(h), (self.forecast_head(h) if self.forecast_head is not None else None)
+
     def forward_signal(
         self, x: torch.Tensor, signal_features: torch.Tensor, targets: torch.Tensor | None = None
     ):
@@ -128,3 +139,14 @@ def outcome_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     if not known.any():
         return pred.sum() * 0.0
     return F.smooth_l1_loss(pred[known], target[known])
+
+
+def pinball_loss(pred: torch.Tensor, target: torch.Tensor, quantiles: torch.Tensor) -> torch.Tensor:
+    """Quantile (pinball) loss. pred: (batch, horizons, quantiles); target: (batch, horizons),
+    NaN = not known and skipped; quantiles: (quantiles,) levels in (0, 1)."""
+    known = ~torch.isnan(target)
+    if not known.any():
+        return pred.sum() * 0.0
+    diff = torch.nan_to_num(target).unsqueeze(-1) - pred
+    loss = torch.maximum(quantiles * diff, (quantiles - 1) * diff)
+    return loss[known].mean()
