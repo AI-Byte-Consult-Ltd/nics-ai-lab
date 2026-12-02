@@ -20,6 +20,7 @@ last line. Research only: nothing is sent to users, the scanner, any model in us
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -31,6 +32,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from nics.common.config import load_config  # noqa: E402
 from nics.market import discovery as dz  # noqa: E402
+from nics.market import falsify as fz  # noqa: E402
+from nics.market import principles as pr  # noqa: E402
 
 VERDICT_RU = {"confirmed": "подтверждена", "not_confirmed": "не подтвердилась на поздней части",
               "no_effect_early": "нет эффекта уже в ранней части", "too_few": "мало случаев"}
@@ -46,6 +49,25 @@ def step(cmd: list[str], timeout: float, log: list[str]) -> bool:
         log.append(f"failed ({p.returncode}): {' '.join(cmd[1:3])}: {(p.stdout + p.stderr)[-600:]}")
         return False
     return True
+
+
+def run_record(run_id: str, snapshot: Path, args_used: dict, summary: dict) -> dict:
+    """What is needed to repeat this night: code version, data (names and checksums), parameters, seed."""
+    def sha(p: Path) -> str:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=ROOT).stdout.strip() or None
+    except OSError:
+        commit = None
+    return {"run_id": run_id, "kind": "research_night", "lab_version": (ROOT / "VERSION").read_text(encoding="utf-8").strip(),
+            "git_commit": commit, "snapshot": snapshot.name,
+            "data_sha256": {p.name: sha(p) for p in sorted(snapshot.glob("*.csv"))} if snapshot.is_dir() else {},
+            "seed": 0, "parameters": {"discovery": dict(dz.PARAMS), "falsify": dict(fz.PARAMS)}, "arguments": args_used,
+            "result": summary}
 
 
 def read_ledger(path: Path) -> dict[str, dict]:
@@ -71,11 +93,23 @@ def ledger_summary(before: dict[str, dict], after: dict[str, dict], today: str) 
 
     def brief(r):
         return {"rule": r["rule"], "dataset": (r["dataset"].split() or [""])[0], "statement": r["statement"],
+                "survived": (r.get("falsification") or {}).get("survived"),
                 "effect_late": (r.get("out") or {}).get("effect"), "n_late": (r.get("out") or {}).get("n"),
                 "since": r.get("first_tested")}
     confirmed = sorted((r for r in after.values() if r["verdict"] == "confirmed"),
-                       key=lambda r: -abs((r.get("out") or {}).get("effect") or 0.0))
+                       key=lambda r: (not (r.get("falsification") or {}).get("survived", True),
+                                      -abs((r.get("out") or {}).get("effect") or 0.0)))
+    conf_all = [r for r in after.values() if r["verdict"] == "confirmed"]
+    attacked = [r for r in conf_all if r.get("falsification")]
+    failed: dict[str, int] = {}
+    for r in attacked:
+        for name in r["falsification"]["failed"]:
+            failed[name] = failed.get(name, 0) + 1
+    whole = fz.ledger_fdr(list(after.values()))
     return {"total": len(after), "by_verdict": by, "tested_today": len(tested_today), "new": len(new),
+            "falsification": {"attacked": len(attacked), "survived": sum(1 for r in attacked if r["falsification"]["survived"]),
+                              "failed_by_check": failed,
+                              "confirmed_over_whole_ledger": sum(1 for r in conf_all if r["id"] in whole)},
             "newly_confirmed": [brief(r) for r in gained] + [brief(r) for r in new if r["verdict"] == "confirmed" and before],
             "no_longer_confirmed": [brief(r) for r in lost],
             "confirmed": [brief(r) for r in confirmed[:12]], "first_run": not before}
@@ -89,9 +123,17 @@ def russian(sm: dict, states_text: str | None, worst: list[dict], log: list[str]
              + (f", новых {sm['new']}" if not sm["first_run"] else "") + ". "
              + ", ".join(f"{VERDICT_RU.get(k, k)}: {v}" for k, v in sorted(by.items(), key=lambda kv: -kv[1])) + ".")
 
+    fa = sm.get("falsification") or {}
+    if fa.get("attacked"):
+        L.append(f"Попытка опровергнуть подтверждённые гипотезы: проверено {fa['attacked']}, выдержали все проверки {fa['survived']}. "
+                 + ("Не прошли: " + ", ".join(f"{fz.CHECKS_RU.get(k, k)}: {v}" for k, v in sorted(fa["failed_by_check"].items(), key=lambda kv: -kv[1])) + ". "
+                    if fa["failed_by_check"] else "")
+                 + f"С поправкой на число гипотез по всей книге сразу остаются подтверждёнными {fa['confirmed_over_whole_ledger']}.")
+
     def line(r):
         eff = f"{r['effect_late']:+.2f}R к остальным сделкам правила" if r.get("effect_late") is not None else "эффект н/д"
-        return f"  [{dz.RULES.get(r['rule'], r['rule'])}, {r['dataset']}] «{r['statement']}»: на поздней части {eff} (n {r.get('n_late')})"
+        return f"  [{dz.RULES.get(r['rule'], r['rule'])}, {r['dataset']}] «{r['statement']}»: на поздней части {eff} (n {r.get('n_late')})" + \
+            ("" if r.get("survived") is None else ", опровержение выдержала" if r["survived"] else ", опровержение НЕ выдержала")
     if sm["newly_confirmed"]:
         L.append("Подтвердились этой ночью впервые:")
         L += [line(r) for r in sm["newly_confirmed"][:8]]
@@ -145,6 +187,20 @@ def main() -> None:
     after = read_ledger(rdir / "hypothesis_ledger.jsonl")
     sm = ledger_summary(before, after, today)
 
+    # the library of principles: what several surviving hypotheses say together (kept apart from the ledger)
+    lib_path = rdir / "principles.json"
+    lib_text = None
+    try:
+        previous = json.loads(lib_path.read_text(encoding="utf-8")) if lib_path.exists() else None
+        lib = pr.build(list(after.values()), previous, today)
+        lib_text = pr.russian(lib)
+        rdir.mkdir(parents=True, exist_ok=True)
+        lib_path.write_text(json.dumps(lib, ensure_ascii=False, indent=1), encoding="utf-8")
+        (rdir / "principles.txt").write_text(lib_text + "\n", encoding="utf-8")
+        sm["principles"] = {"by_status": lib["by_status"], "chance": lib["chance"]}
+    except Exception as e:  # the library must never stop the night
+        log.append(f"principles: {type(e).__name__}: {e}")
+
     states_text = None
     if not args.skip_states:
         cmd = [py, "scripts/states_research.py", "--config", args.config, "--snapshot", args.snapshot, "--out", str(rdir)]
@@ -159,12 +215,25 @@ def main() -> None:
         except ValueError:
             worst = []
     text = russian(sm, states_text, worst, log)
+    if lib_text:
+        text += "\n\n" + lib_text
     out = {"ledger": sm, "model_worst": worst[:5], "not_done": log, "updated_at": datetime.now(timezone.utc).isoformat()}
     (shadow / "research_last.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     (shadow / "research_last.txt").write_text(text + "\n", encoding="utf-8")
+    run_id = "night-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    try:
+        rec = run_record(run_id, Path(args.snapshot), {k: v for k, v in vars(args).items() if k != "config"},
+                         {"ledger": {k: sm[k] for k in ("total", "by_verdict", "tested_today", "new")},
+                          "falsification": sm.get("falsification"), "principles": sm.get("principles"), "not_done": log})
+        rdir.mkdir(parents=True, exist_ok=True)
+        with open(rdir / "runs.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as e:
+        log.append(f"run record: {e}")
     print(text)
-    print(json.dumps({"ledger": {k: sm[k] for k in ("total", "by_verdict", "tested_today", "new")},
+    print(json.dumps({"run_id": run_id, "ledger": {k: sm[k] for k in ("total", "by_verdict", "tested_today", "new")},
                       "newly_confirmed": len(sm["newly_confirmed"]), "no_longer_confirmed": len(sm["no_longer_confirmed"]),
+                      "falsification": sm.get("falsification"), "principles": sm.get("principles"),
                       "not_done": [x.split(":")[0] for x in log]}, ensure_ascii=False))
 
 

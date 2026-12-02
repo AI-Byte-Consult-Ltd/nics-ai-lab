@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from nics.market import data as market  # noqa: E402
 from nics.market import discovery as dz  # noqa: E402
+from nics.market import falsify as fz  # noqa: E402
 from nics.telemetry.push import push  # noqa: E402
 
 VERDICT_RU = {"confirmed": "подтвердилась", "not_confirmed": "не подтвердилась на поздней части",
@@ -76,9 +77,13 @@ def russian(rule: str, studies: list[dict], transfers: dict, props: list[str]) -
         conf = [h for h in s["hypotheses"] if h["verdict"] == "confirmed" and not h["fixed"]]
         fail = [h for h in s["hypotheses"] if h["verdict"] == "not_confirmed" and not h["fixed"]]
         if conf:
-            L.append("Подтвердились:")
+            L.append(f"Подтвердились (из них выдержали попытку опровержения: {s.get('survived', 0)} из {len(conf)}):")
             for h in conf:
                 L.append(line(h))
+                fa = h.get("falsification")
+                if fa:
+                    L.append("    попытка опровергнуть: " + ("выдержала все проверки" if fa["survived"] else
+                             "НЕ выдержала: " + ", ".join(fz.CHECKS_RU.get(x, x) for x in fa["failed"])))
                 tr = [x for x in transfers.get(s["dataset"], {}).get(h["id"], [])]
                 for x in tr:
                     L.append(f"    перенос на {x['to']}: {x['effect']:+.2f}R к остальным (t {x['t']:+}, n {x['n']}), "
@@ -108,7 +113,13 @@ def update_ledger(path: Path, studies: list[dict], version: str) -> int:
             row = {"id": h["id"], "rule": h["rule"], "dataset": h["dataset"], "statement": h["statement"],
                    "verdict": h["verdict"], "in": h["in"], "out": h["out"], "p": h.get("p"),
                    "tested": today, "lab_version": version, "key": dz.LEDGER_KEY_VERSION,
-                   "first_tested": prev.get("first_tested") or prev.get("tested") or today}
+                   "first_tested": prev.get("first_tested") or prev.get("tested") or today,
+                   "cond": [{"feature": c["feature"], "bucket": c.get("bucket"), "fixed": bool(c.get("fixed"))}
+                            for c in h["cond"].get("parts", [h["cond"]])] if h.get("cond") else None}
+            if h.get("falsification"):
+                fa = h["falsification"]
+                row["falsification"] = {"survived": fa["survived"], "failed": fa["failed"],
+                                        "checks": {c["name"]: {k: v for k, v in c.items() if k != "name"} for c in fa["checks"]}}
             if prev and prev.get("verdict") != h["verdict"]:  # the verdict moved since the last run: keep the trace
                 row["previous_verdict"], row["verdict_changed"] = prev.get("verdict"), today
             elif prev.get("verdict_changed"):
@@ -120,7 +131,7 @@ def update_ledger(path: Path, studies: list[dict], version: str) -> int:
 
 
 def run_rule(rule: str, daily: list, hourly: list, split_t: float, seed: int) -> dict:
-    sets = []
+    sets, used = [], []
     for name, series, intraday, split in (("D1", daily, False, split_t), ("H1", hourly, True, None),
                                           ("H4", [dz.to_4h(s) for s in hourly], True, None)):
         t0 = time.time()
@@ -133,7 +144,15 @@ def run_rule(rule: str, daily: list, hourly: list, split_t: float, seed: int) ->
         st = dz.study(ev, rule, label, intraday, split, seed=seed)
         print(f"  {rule} {label}: events {len(ev)}, confirmed {st.get('confirmed', 0)}, {time.time() - t0:.0f}s", flush=True)
         sets.append((st, ev, intraday))
+        used.append((name, series, intraday, split))
     studies = [s for s, _, _ in sets]
+    # the second opinion: every confirmed hypothesis is attacked with its thresholds frozen (falsify.py)
+    for (st, ev, intraday), (_, series, _, _) in zip(sets, used):
+        for h in st["hypotheses"]:
+            if h["verdict"] == "confirmed" and not h["fixed"]:
+                h["falsification"] = fz.falsify(h, ev, st["split_t"], intraday, series, seed=seed)
+        conf = [h for h in st["hypotheses"] if h["verdict"] == "confirmed" and not h["fixed"]]
+        st["survived"] = sum(1 for h in conf if h["falsification"]["survived"])
     transfers: dict = {}
     flat: dict = {}
     for st, _, _ in sets:

@@ -79,6 +79,10 @@ def main() -> None:
         last = json.loads(r.stdout.strip().splitlines()[-1])
         assert last["ledger"]["total"] == 4 and last["not_done"] == []
         assert "Книга гипотез: 4 записей" in (tmp / "exp" / "shadow" / "research_last.txt").read_text(encoding="utf-8")
+        # the night left a record that lets it be repeated, and the principles library next to the ledger
+        runs = [json.loads(x) for x in (led.parent / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert runs[-1]["run_id"] == last["run_id"] and runs[-1]["lab_version"] and "discovery" in runs[-1]["parameters"]
+        assert (led.parent / "principles.json").exists() and "principles" in last
         r = subprocess.run(base, capture_output=True, text=True, encoding="utf-8")
         assert r.returncode == 0 and json.loads(r.stdout.strip().splitlines()[-1])["not_done"], r.stdout[-800:]
     finally:
