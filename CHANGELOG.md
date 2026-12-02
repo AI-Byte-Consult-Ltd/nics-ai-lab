@@ -14,6 +14,28 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.27.0] - 2026-12-02
+
+### Added
+- Experience records (`src/nics/market/experience.py`, `scripts/experience_report.py`, test
+  `tests/test_experience.py`): one record per real trade idea (scanner signal strong or weak,
+  shadow trade, EA-filled manual signal, own MT5 trade) with the plan's result in R, best and
+  worst move until the result, what price did in the day after the result (stopped and then
+  reached the target; took and then ran on or came back to the entry), how our systems recorded
+  the close, what users decided on the delivered signal (counts, no user ids) and the shadow
+  forecast made before the result with its error. Nightly step 2d of `self_learn.py` writes
+  `shadow/experience.csv`, `experience_last.json` and `experience_last.txt`; the text goes to
+  the private dashboard with the direction and rules summaries. A score made after the result
+  is never counted as a forecast; an unfinished day after the result leaves the fields empty.
+- `scripts/fetch_market_data.py`: new table `signal_decisions.csv` (per signal: deliveries, sent,
+  accepted, declined, expired, pending), from a new read-only branch of the lab export.
+
+### Notes
+- Records and report only. Training targets are unchanged in this release (still "TP1 before
+  the stop"); real results as targets come as a trial model (stage 1b of
+  `docs/research_program_2026-12-02.md`). No numbers on real data yet: the first report appears
+  after the next nightly cycle.
+
 ## [0.26.0] - 2026-12-02
 
 ### Added

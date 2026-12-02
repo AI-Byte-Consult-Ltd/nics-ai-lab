@@ -202,6 +202,14 @@ def main() -> None:
         except (RuntimeError, ValueError, IndexError) as e:
             log(f"rules shadow skipped: {e}")
 
+        # 2d. experience: every real trade with its full result, what price did after the exit,
+        # what users chose and where the shadow forecast was wrong (src/nics/market/experience.py)
+        try:
+            out = run([py, "scripts/experience_report.py", "--config", args.config, "--snapshot", str(snap)], log)
+            report["experience"] = json.loads(out.strip().splitlines()[-1])
+        except (RuntimeError, ValueError, IndexError) as e:
+            log(f"experience report skipped: {e}")
+
         # 3. challengers
         last_scratch = champion.get("last_scratch_at") if champion else None
         need_scratch = (args.from_scratch or champ_score is None or not last_scratch or
@@ -357,7 +365,8 @@ def main() -> None:
                 push("nics-trading", "self_learn", report, cycle=stamp, log=log)
                 # direction summary + candidate-rules summary go in one text block on the desk
                 texts = [p.read_text(encoding="utf-8", errors="replace").strip()
-                         for p in (base / "shadow" / "direction_last.txt", base / "shadow" / "rules_last.txt")
+                         for p in (base / "shadow" / "direction_last.txt", base / "shadow" / "rules_last.txt",
+                                   base / "shadow" / "experience_last.txt")
                          if p.exists()]
                 if texts:
                     push("nics-trading", "direction", report.get("direction_shadow") or {},
