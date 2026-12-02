@@ -14,6 +14,32 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.32.0] - 2026-12-02
+
+### Added
+- Falsification (`market/falsify.py`): every hypothesis confirmed by the discovery engine is
+  attacked with its thresholds frozen: permutation of outcomes inside each instrument, removal of
+  any one instrument, four stretches of time, longs and shorts apart, the same rule on charts
+  whose bars are put in a random order (a mechanical effect of the trade construction), and a
+  lookahead check of the state. The ledger keeps the result of every check. `ledger_fdr` repeats
+  the multiple-testing correction over the whole ledger.
+- Principles library (`market/principles.py`, files `experiments/research/principles.json` and
+  `.txt`, kept apart from the hypothesis ledger): hypotheses that survived are merged by state
+  feature and direction across rule families and timeframes, with the statuses discovered,
+  testing, confirmed in limited conditions, confirmed independently, refuted, the places where a
+  principle holds and where the opposite was found, and a chance control of the grouping.
+- `research_night.py` writes one record per night to `experiments/research/runs.jsonl`: run id,
+  code version and commit, data checksums, parameters, seed, result.
+
+### Measured (02.12.2026, public daily and two-year hourly history, one run)
+- Of 28 confirmed hypotheses 16 survived every attack; 8 failed the permutation test, 7 the
+  long / short test, 1 the test over stretches of time. None was mechanical, none leaked the future.
+  With the correction over the whole ledger (872 hypotheses) 20 stay confirmed.
+- Library: 1 principle confirmed in limited conditions (daily bars only, three rule families:
+  the closer the event bar closes to its extreme in the trade direction, the worse the trade
+  against the rule's other trades), 5 being tested, 3 refuted, none confirmed independently.
+  Chance alone gives 0.69 "limited" and 0.33 "independent" principles on average.
+
 ## [0.31.0] - 2026-12-02
 
 ### Changed
