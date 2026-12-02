@@ -96,6 +96,30 @@ def run(cmd: list[str], log) -> str:
     return p.stdout
 
 
+def forecast_text(t: dict, title: str | None = None) -> str:
+    """Short Russian summary of the forecast-head trial for the private dashboard."""
+    f = t.get("forecast") or {}
+    L = [title or "Пробная модель с прогнозом на 5, 15 и 30 свечей вперёд. Прогноз даётся диапазоном: нижний, средний и "
+         "верхний уровень. Проверка на прошлом. В торговле ничего не меняется."]
+    if t.get("val_score") is not None:
+        cs = t.get("champion_val_score")
+        L.append(f"Общая оценка на проверочной части (меньше лучше): пробная {t['val_score']:.4f}"
+                 + (f", действующая {cs:.4f}." if cs is not None else ", действующей модели ещё нет."))
+    for name, key in (("Свежие недели, все данные", "test"), ("Свежие недели, только свечи нашего брокера", "test_broker_only")):
+        hz = (f.get(key) or {}).get("by_horizon") or {}
+        if not hz or (key != "test" and hz == ((f.get("test") or {}).get("by_horizon") or {})):
+            continue
+        want = (f.get(key) or {}).get("band_should_hold", 0.8)
+        L.append(f"{name} (в честном диапазоне должно оказываться {want * 100:.0f} % исходов):")
+        for h, m in hz.items():
+            L.append(f"  через {h} свечей: в диапазон попало {m['in_band'] * 100:.0f} % из {m['n']}; ошибка прогноза "
+                     f"{m['pinball']:.3f} против {m['no_knowledge_pinball']:.3f} у прогноза без знаний, "
+                     f"{'лучше' if (m['skill'] or 0) > 0 else 'не лучше'} на {abs(m['skill'] or 0) * 100:.1f} %")
+    if len(L) <= 2:
+        L.append("Для оценки прогноза на свежих неделях данных пока мало.")
+    return "\n".join(L)
+
+
 def outcome_text(t: dict) -> str:
     """Short Russian summary of the outcome-head trial for the private dashboard."""
     names = {"mfe_r": "ход цены в сторону сделки", "mae_r": "ход против сделки", "time_share": "время до результата",
@@ -243,8 +267,10 @@ def main() -> None:
         champ_man = json.loads((champ_dir / "training-manifest.json").read_text(encoding="utf-8")) \
             if champion and (champ_dir / "training-manifest.json").exists() else {}
         champ_has_outcomes = bool(champ_man.get("outcome_head"))
+        champ_has_forecast = bool(champ_man.get("forecast_head"))
         if need_scratch:
-            plans.append(("scratch", ["--outcomes", "on"] if champ_has_outcomes else []))
+            plans.append(("scratch", (["--outcomes", "on"] if champ_has_outcomes else [])
+                          + (["--forecast", "on"] if champ_has_forecast else [])))
         # daily trend context (trend_context.py, 0.14.0) as a fair trial: a fresh model WITH the six
         # trend features, judged like every challenger (validation score on the same new data).
         # It replaces the champion only if it is better; then the champion keeps the features.
@@ -272,6 +298,14 @@ def main() -> None:
         if oc.get("trial") and not oc.get("enabled") and not champ_has_outcomes and (need_scratch or not outcome_file.exists()):
             plans.append(("outcomes", ["--outcomes", "on", "--trend-context", "on" if champ_has_trend else "off",
                                        "--add-ons", "on" if champ_has_addons else "off"]))
+        # forecast with uncertainty (stage 2, 0.29.0), a trial in the same way: a fresh model that also
+        # forecasts the move after 5 / 15 / 30 bars as a range, with the champion's other settings.
+        fc = cfg.get("forecast") or {}
+        forecast_file = base / "shadow" / "forecast_trial_last.json"
+        if fc.get("trial") and not fc.get("enabled") and not champ_has_forecast and (need_scratch or not forecast_file.exists()):
+            plans.append(("forecast", ["--forecast", "on", "--trend-context", "on" if champ_has_trend else "off",
+                                       "--add-ons", "on" if champ_has_addons else "off",
+                                       "--outcomes", "on" if champ_has_outcomes else "off"]))
         results = []
         for kind, extra in plans:
             exp = f"self-{stamp}-{kind}"
@@ -284,7 +318,8 @@ def main() -> None:
                             "signal_test_auc": (m.get("signal") or {}).get("test", {}).get("auc"),
                             "horizon_test_acc": m["horizon"]["test"].get("accuracy"),
                             "horizon_majority": m["horizon"]["test"].get("majority_baseline"),
-                            **({"outcome": m["outcome"]} if m.get("outcome") else {})})
+                            **({"outcome": m["outcome"]} if m.get("outcome") else {}),
+                            **({"forecast": m["forecast"]} if m.get("forecast") else {})})
             log(f"challenger {exp}: val_score {m['val_score']:.4f} (test {m['test_score']:.4f}, report only)")
         report["challengers"] = results
         trial = next((r for r in results if r["kind"] == "trend"), None)
@@ -308,6 +343,17 @@ def main() -> None:
             addon_file.write_text(json.dumps(report["add_on_trial"], indent=2), encoding="utf-8")
             log(f"add-on trial: val {atrial['val_score']:.4f} vs champion {champ_score} and other challengers {others}")
 
+        ftrial = next((r for r in results if r["kind"] == "forecast"), None)
+        if ftrial:
+            others = [r["val_score"] for r in results if r["kind"] != "forecast"]
+            report["forecast_trial"] = {"val_score": ftrial["val_score"], "champion_val_score": champ_score,
+                                        "best_other_challenger": min(others) if others else None,
+                                        "forecast": ftrial.get("forecast"), "at": datetime.now(timezone.utc).isoformat()}
+            forecast_file.parent.mkdir(parents=True, exist_ok=True)
+            forecast_file.write_text(json.dumps(report["forecast_trial"], indent=2), encoding="utf-8")
+            (base / "shadow" / "forecast_trial_last.txt").write_text(forecast_text(report["forecast_trial"]) + "\n",
+                                                                     encoding="utf-8")
+            log(f"forecast trial: val {ftrial['val_score']:.4f} vs champion {champ_score} and other challengers {others}")
         otrial = next((r for r in results if r["kind"] == "outcomes"), None)
         if otrial:
             others = [r["val_score"] for r in results if r["kind"] != "outcomes"]
@@ -415,7 +461,8 @@ def main() -> None:
                 texts = [p.read_text(encoding="utf-8", errors="replace").strip()
                          for p in (base / "shadow" / "direction_last.txt", base / "shadow" / "rules_last.txt",
                                    base / "shadow" / "experience_last.txt",
-                                   base / "shadow" / "outcome_trial_last.txt")
+                                   base / "shadow" / "outcome_trial_last.txt",
+                                   base / "shadow" / "forecast_trial_last.txt")
                          if p.exists()]
                 if texts:
                     push("nics-trading", "direction", report.get("direction_shadow") or {},

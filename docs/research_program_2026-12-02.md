@@ -108,11 +108,26 @@ values are optimistic. Nothing here is a forecast.
 | 0 | Hypothesis engine and ledger | this release | `market/discovery.py` | done 02.12 |
 | 1a | Experience with real results | user decisions per signal exported (counts only, no user ids); one record per real trade: result in R, best and worst move, time to result, where price went in the day after the exit, how our systems recorded the close, the shadow forecast made before the result and its error; nightly report | n8n `[41 LAB]` (read-only SELECT), `fetch_market_data.py`, `market/experience.py`, `scripts/experience_report.py`, step 2d of `self_learn.py` | done 02.12 (0.27.0); first numbers on real data after the next nightly cycle |
 | 1b | Real results as training targets | optional third head of the model: for every real setup it learns how far price went for the trade and against it, the time to the result and how far price went in the day after (a stopped trade that then reached the target is seen); the day-after number is hidden in training when that day reaches into validation; trial model in the nightly cycle, judged by the unchanged validation score | `models/trading/model.py`, `training/trading.py`, `train_trading.py --outcomes on`, `self_learn.py` | built 02.12 (0.28.0); done when the trial's validation score and its outcome error on fresh weeks are known on real data |
-| 2 | Forecast with uncertainty | head predicting the move after 5 / 15 / 30 bars as quantiles (10 / 50 / 90 %) and the range reached, pinball loss; trial slot next to the champion | `models/trading/model.py`, `training/trading.py`, `train_trading.py` | on fresh weeks the 10-90 % band holds 75-85 % of outcomes and the loss beats the no-skill band |
+| 2 | Forecast with uncertainty | optional fourth head: the close after 5 / 15 / 30 bars as three levels (10 / 50 / 90 %) in ATR units, on every timeframe, pinball loss; targets known after the training boundary are hidden; trial model in the nightly cycle; metrics against a forecast without knowledge (the training quantiles of the same timeframe) | `models/trading/model.py`, `training/trading.py`, `train_trading.py --forecast on`, `self_learn.py` | built 02.12 (0.29.0). First measurement, public D1 + W1 only, one run: see below. Done when the same is known on our broker candles (15 min to 4 h) |
 | 3 | States, not candles | states learned from the encoder output (clusters of Z) compared with hand-made ones (trend, range, transition, unstable): do they separate later outcomes on unseen data | new `market/states.py` | states differ in later volatility / direction out of sample |
 | 4 | Self-research every night | discovery for every rule in the registry after the nightly cycle; new event set "where the model was most wrong" from stage 1; ledger on the CEO desk | `self_learn.py`, `discovery.py`, n8n `[42 OPS]` | the desk shows new, confirmed, refuted hypotheses per week |
 | 5 | Principles library | a hypothesis becomes a principle only when confirmed on at least two rules and two scales or asset groups; principles become model inputs in a trial model that must beat the champion | `market/registry.py`, `docs/rules_registry.md` | first principle with forward evidence, or an honest "none yet" |
 | 6 | Outside the market | the same engine and the stage-2 head on non-financial series (public physical and information series); does what was learned on markets help there against a model trained from zero | new `scripts/transfer_research.py` | a measured yes or no |
+
+First measurement of stage 2 (02.12.2026, public daily and weekly history of 40 instruments, model
+trained from random weights on bars before 08.05.2023, tested on 13.03.2025 onwards, one run, one
+seed; our broker candles were not available in the cloud):
+
+| Horizon | Real moves inside the 10-90 % range (honest value 80 %) | Pinball loss, model | Without knowledge | Better by |
+|---|---|---|---|---|
+| 5 bars | 81 % of 13 188 | 0.408 | 0.417 | 2.3 % |
+| 15 bars | 80 % of 12 688 | 0.711 | 0.727 | 2.2 % |
+| 30 bars | 82 % of 11 938 | 1.025 | 1.052 | 2.6 % |
+
+Read plainly: the range is honest (it holds about as many outcomes as it claims) and slightly
+narrower than a fixed range. The gain is small, on daily bars only (about +2.7 %; on weekly bars
+none), and samples of neighbouring days overlap, so it is not yet evidence of a forecast of
+direction. It is a past test, not a forecast of future results.
 
 Order of work: 1 and 2 first (they give the model real results and a forecast that can be
 wrong in a measurable way), 4 and 5 run on top of them, 3 and 6 are research with uncertain
