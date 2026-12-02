@@ -5,6 +5,7 @@ A snapshot is a directory (data/market/<date>/) written by:
       candles.csv          Vantage MT5 bridge candles, all instruments, 1min..4h
       signals.csv          every NICS scanner signal (all modes, strong and weak)
       signal_events.csv    signal lifecycle (TP/SL/breakeven/time exit events)
+      signal_decisions.csv what users decided on each delivered signal (counts, no user ids)
       swing_shadow.csv     our shadow swing strategies, trade by trade
       manual_algo.csv      manual signals executed by our EA
       economic_events.csv, journal.csv, instrument_specs.csv

@@ -56,6 +56,9 @@ TABLES = {
         "mae_r", "delivery_status", "opportunity_score", "strategy_mode", "execution_timeframe",
         "production_gate_passed", "approved_for_publication"]),
     "signal_events": ("signal_events.csv", ["id", "signal_id", "event_type", "price", "event_time"]),
+    # what users decided on each delivered signal: counts per signal, no user ids (0.27.0)
+    "signal_decisions": ("signal_decisions.csv", [
+        "signal_id", "deliveries", "sent", "accepted", "declined", "expired", "pending", "first_accept_at"]),
     "swing_shadow": ("swing_shadow.csv", [
         "id", "strategy", "symbol", "direction", "signal_bar_time", "signal_close", "day_atr", "stop_loss",
         "entry_time", "entry_price", "risk", "take_profit", "spread", "cost_r", "status", "bars_held",
