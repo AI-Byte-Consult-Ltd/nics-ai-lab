@@ -14,6 +14,27 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.26.0] - 2026-12-02
+
+### Added
+- Hypothesis discovery (`src/nics/market/discovery.py`, `scripts/discovery_research.py`,
+  `scripts/windows/discovery.bat`, test `tests/test_discovery.py`): for one rule the lab builds
+  the events, the rule's own trade in R and the state of the market at the event, generates
+  hypotheses mechanically (each state feature low / middle / high, pairs of the strongest),
+  forms them on the early part of history and confirms them only on the late part
+  (Benjamini-Hochberg 10 %, same sign in both halves), runs the same search on shuffled outcomes
+  as a chance control, tests confirmed hypotheses on other timeframes with frozen thresholds and
+  writes every hypothesis with its verdict to `experiments/research/hypothesis_ledger.jsonl`.
+  Rules: close beyond the 20-bar channel (with and without ADX > 20), EMA20 pullback, level
+  bounce, range both sides. The rule's own condition is tested as well.
+- `docs/research_program_2026-12-02.md`: the research program mapped to the code, what training
+  really uses from our trades, the first measured results and the stages.
+
+### Notes
+- Research only: nothing is sent to users, the scanner, any model in use, any account or any EA.
+- Measured on public history on 02.12.2026 (numbers in the doc). The hypotheses are an
+  enumeration, the neural model does not take part yet.
+
 ## [0.25.0] - 2026-11-28
 
 ### Added
