@@ -7,7 +7,7 @@ cd /d "%~dp0\..\.."
 if not exist logs mkdir logs
 set PYTHONIOENCODING=utf-8
 chcp 65001 >nul
-git pull --ff-only
+git pull --ff-only origin main
 venv\Scripts\python.exe scripts\geo_fetch.py --sources smithsonian,nhm,commons >> logs\geo.txt 2>&1
 venv\Scripts\python.exe scripts\geo_build.py >> logs\geo.txt 2>&1
 venv\Scripts\python.exe scripts\train_geo.py %* >> logs\geo.txt 2>&1

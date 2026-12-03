@@ -5,6 +5,6 @@ rem Result: experiments\research\discovery_<rule>_last.txt and hypothesis_ledger
 cd /d "%~dp0\..\.."
 set PYTHONIOENCODING=utf-8
 chcp 65001 >nul
-git pull --ff-only
+git pull --ff-only origin main
 venv\Scripts\python.exe scripts\discovery_research.py %*
 pause
