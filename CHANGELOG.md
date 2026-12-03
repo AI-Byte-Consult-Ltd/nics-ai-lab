@@ -14,6 +14,16 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.34.1] - 2026-12-03
+
+### Fixed
+- Laptop code was stuck at 28.11 (0.25.0): every night since then `git pull --ff-only` failed with
+  "Cannot fast-forward to multiple branches" whenever GitHub had a new branch, so the laptop never
+  got 0.26-0.34. All `.bat` files and the remote Language start now pull `origin main` explicitly.
+- `direction_report.py` and `rules_shadow.py` crashed every night on the Windows console code page
+  (UnicodeEncodeError cp1252 on Russian text), so the direction and rules reports were skipped.
+  The `.bat` files that run Python now set `PYTHONIOENCODING=utf-8`.
+
 ## [0.34.0] - 2026-12-02
 
 ### Added

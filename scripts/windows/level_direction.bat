@@ -4,6 +4,6 @@ rem Takes a few minutes. The summary goes to the private dashboard and to experi
 cd /d "%~dp0\..\.."
 set PYTHONIOENCODING=utf-8
 chcp 65001 >nul
-git pull --ff-only
+git pull --ff-only origin main
 venv\Scripts\python.exe scripts\level_direction_research.py %*
 pause

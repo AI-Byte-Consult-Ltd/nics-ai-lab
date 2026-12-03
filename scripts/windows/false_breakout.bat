@@ -5,6 +5,6 @@ rem The summary goes to the private dashboard and to experiments\research\false_
 cd /d "%~dp0\..\.."
 set PYTHONIOENCODING=utf-8
 chcp 65001 >nul
-git pull --ff-only
+git pull --ff-only origin main
 venv\Scripts\python.exe scripts\false_breakout_research.py --fetch %*
 pause
