@@ -78,7 +78,7 @@ def train_one(args, snap: Path, exp: str, extra: list[str]) -> tuple[Path, dict]
     if args.no_public:
         cmd += ["--no-public"]
     print("$ " + " ".join(cmd), flush=True)
-    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if p.returncode != 0:
         raise RuntimeError((p.stdout + p.stderr)[-3000:])
     rel = Path(re.findall(r"RELEASE_DIR=(.+)", p.stdout)[-1].strip())

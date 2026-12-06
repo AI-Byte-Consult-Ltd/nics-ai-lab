@@ -14,6 +14,15 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.35.1] - 2026-12-07
+
+### Fixed
+- The nightly cycle has failed at the direction report since 05.12 (and so trained nothing): since
+  0.34.1 the child scripts print UTF-8, but `self_learn.py` read their output with the Windows code
+  page (cp1252); a byte it cannot decode killed the reader thread, the output became `None`, and
+  `None + str` ended the cycle ("unsupported operand type(s) for +: 'NoneType' and 'str'").
+  `self_learn.py` and `candle_trader.py` now read child output as UTF-8 (undecodable bytes replaced).
+
 ## [0.35.0] - 2026-12-06
 
 ### Added
