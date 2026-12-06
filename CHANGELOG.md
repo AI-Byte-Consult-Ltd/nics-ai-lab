@@ -14,6 +14,29 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.35.0] - 2026-12-06
+
+### Added
+- Broker trade reports as training data (`scripts/import_broker_report.py`): MT5 "Trade History
+  Report" (.xlsx) and MT4 "Detailed Statement" (.htm) become `own_trades_<label>.csv` in the
+  existing own-trades format, for accounts whose terminal is not on the laptop and for trade
+  histories shared with us. Server time -> UTC (UTC+2 / +3 by US summer time, checked against a
+  public BTC price), SL/TP from the opening order, no account number or name written,
+  `provenance.json` per label (file, sha256, broker, dates, counts). Re-importing a newer report of
+  the same account adds only new positions.
+- `self_learn.py` copies `data/own_trades/` and `experiments/trading/nics-trading-nano/own_trades/`
+  into every night's snapshot.
+- `data.rebase_foreign`: another broker's prices are shifted onto our feed by the median entry gap
+  per label, symbol and week before labelling on our candles; risk and reward distances unchanged.
+- `data.dedupe_own_trades`: a trade that executed one of our scanner / EA manual ideas, or the same
+  position present in two files, is counted once.
+- `canonical_symbol`: other brokers' names (btcusdt, us2000, ger_40, FRA_40, USOIL, NVDA.us, ...).
+
+### Unchanged
+- Model, features, setup kinds and the time split are unchanged: the split boundaries come from
+  candle samples, so added trades fall into train / val / test by their own time. Docs:
+  `docs/broker_reports_2026-12-06.md`.
+
 ## [0.34.1] - 2026-12-03
 
 ### Fixed

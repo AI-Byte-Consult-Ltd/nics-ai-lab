@@ -209,6 +209,10 @@ def build(snapshot: Path, interval: str = "15min", max_bars: int = 192, predicti
     for s in series.values():
         market.bar_features(s)
     setups, skipped = market.load_setups(snapshot, set(series))
+    setups, rb = market.rebase_foreign(setups, series)
+    for why, n in rb.items():
+        if why != "shifted" and n:
+            skipped[f"own_trade:{why}"] = skipped.get(f"own_trade:{why}", 0) + n
     recorded, decisions, preds = _recorded(snapshot), _decisions(snapshot), _predictions(predictions)
     algo, algo_rec, algo_counts = _algo_trades(snapshot, set(series))  # report only: never a training setup
     setups = setups + algo

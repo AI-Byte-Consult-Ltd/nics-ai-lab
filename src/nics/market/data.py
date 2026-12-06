@@ -156,7 +156,7 @@ SYMBOL_ALIASES = {
     "SILVER": "XAG/USD", "BTCUSD": "BTC/USD", "ETHUSD": "ETH/USD", "CLBRENT": "UKOUSDft",
     "UKOUSD": "UKOUSDft", "UKOUSDFT": "UKOUSDft", "BRENT": "UKOUSDft", "NVDA": "NVIDIA",
     "NVIDIA": "NVIDIA", "TSLA": "TSLA", "META": "META", "AMZN": "AMAZON", "AMAZON": "AMAZON",
-    "NFLX": "NFLX", "SPCX": "SPCX",
+    "NFLX": "NFLX", "SPCX": "SPCX", "USOIL": "USOUSD", "WTI": "USOUSD", "FRA40": "FRA40", "US2000": "US2000",
 }
 
 
@@ -183,13 +183,26 @@ def _read(path: Path) -> list[dict]:
 def canonical_symbol(raw: str, known: set[str]) -> str | None:
     if raw in known:
         return raw
-    key = "".join(ch for ch in raw.upper() if ch.isalnum())
+    norm = lambda x: "".join(ch for ch in x.upper() if ch.isalnum())  # noqa: E731
+    key = norm(raw)
     cands = [key] + [key[: -len(s)] for s in ("PRO", "RAW", "ECN", "M", "R") if key.endswith(s)]
+    if "." in raw:  # other brokers' suffixes: PG.us, US2000.r -> PG, US2000
+        cands.append(norm(raw.split(".")[0]))
+    if key.endswith("USDT"):  # crypto quoted in tether on some brokers: BTCUSDt -> BTCUSD
+        cands.append(key[:-1])
+    # our own feed names with a suffix (US2000.r, FRA40.r) match their bare form
+    bare = {norm(s.split(".")[0]): s for s in known}
     for k in cands:
-        if k in SYMBOL_ALIASES and SYMBOL_ALIASES[k] in known:
-            return SYMBOL_ALIASES[k]
+        if k in SYMBOL_ALIASES:
+            a = SYMBOL_ALIASES[k]
+            if a in known:
+                return a
+            if norm(a.split(".")[0]) in bare:
+                return bare[norm(a.split(".")[0])]
         if len(k) == 6 and f"{k[:3]}/{k[3:]}" in known:  # EURUSD -> EUR/USD
             return f"{k[:3]}/{k[3:]}"
+        if k in bare:
+            return bare[k]
     return None
 
 
@@ -384,8 +397,84 @@ def load_setups(snapshot: Path, known_symbols: set[str]) -> tuple[list[dict], di
             add(f"own-{r.get('label')}-{r.get('position_id')}", "own_trade",
                 canonical_symbol(r.get("symbol") or "", known_symbols), r.get("direction"),
                 _ts(r["open_time"]) if r.get("open_time") else None,
-                _f(r.get("open_price")), _f(r.get("stop_loss")), _f(r.get("take_profit")))
-    return out, skipped
+                _f(r.get("open_price")), _f(r.get("stop_loss")), _f(r.get("take_profit")),
+                label=r.get("label") or "", price_basis=r.get("price_basis") or "")
+    return dedupe_own_trades(out, skipped), skipped
+
+
+def dedupe_own_trades(setups: list[dict], skipped: dict) -> list[dict]:
+    """Trades from account files that are already in the data as another record are dropped:
+      - the same position in two files of different labels (a terminal export and an imported
+        broker report): same symbol, side and entry price, opened within 3 h 1 min (the report
+        clock may be the broker's server time);
+      - a trade that executed one of our own ideas (scanner signal or EA manual order): same
+        symbol and side, opened from 1 min before to 15 min after the idea was created."""
+    ideas: dict[tuple, list[float]] = {}
+    for st in setups:
+        if st["kind"].startswith("scanner") or st["kind"] == "ea_manual":
+            ideas.setdefault((st["symbol"], st["direction"]), []).append(st["t"])
+    for v in ideas.values():
+        v.sort()
+    seen: dict[tuple, list[tuple[float, str]]] = {}
+    out = []
+    for st in setups:
+        if st["kind"] != "own_trade":
+            out.append(st)
+            continue
+        key = (st["symbol"], st["direction"])
+        ts = ideas.get(key, [])
+        j = int(np.searchsorted(ts, st["t"] - 900, side="left"))
+        if j < len(ts) and ts[j] <= st["t"] + 60:
+            skipped["own_trade:same_as_our_idea"] = skipped.get("own_trade:same_as_our_idea", 0) + 1
+            continue
+        pk = key + (round(st["entry"], 6),)
+        lab = st.get("label", "")
+        if any(abs(t - st["t"]) <= 3 * 3600 + 60 and l != lab for t, l in seen.get(pk, [])):
+            skipped["own_trade:duplicate_position"] = skipped.get("own_trade:duplicate_position", 0) + 1
+            continue
+        seen.setdefault(pk, []).append((st["t"], lab))
+        out.append(st)
+    return out
+
+
+def rebase_foreign(setups: list[dict], series: dict, max_gap: float = 0.10) -> tuple[list[dict], dict]:
+    """Trades from another broker's report (price_basis "foreign") quote that broker's prices,
+    which differ from our feed by a few points (index CFDs, Brent on a later futures month).
+    Their outcome is labelled on OUR candles, so entry / SL / TP are shifted by the median gap
+    between the trade's entry and the middle of our bar at that moment, per label, symbol and
+    week; distances (risk, reward) stay exactly as traded. A week whose gap is over `max_gap`
+    of the price (a wrong symbol match) drops its trades. Returns (setups, counts)."""
+    gaps: dict[tuple, list[float]] = {}
+    for st in setups:
+        if st.get("price_basis") != "foreign" or st["symbol"] not in series:
+            continue
+        s = series[st["symbol"]]
+        k = int(np.searchsorted(s.t, st["t"], side="right")) - 1
+        if 0 <= k < len(s.t) and st["t"] - s.t[k] <= 2 * s.bar_seconds:
+            wk = int(st["t"] // (7 * 86400))
+            gaps.setdefault((st.get("label"), st["symbol"], wk), []).append(st["entry"] - (s.h[k] + s.l[k]) / 2)
+    med = {k: float(np.median(v)) for k, v in gaps.items()}
+    counts = {"shifted": 0, "no_bars": 0, "gap_too_big": 0}
+    out = []
+    for st in setups:
+        if st.get("price_basis") != "foreign":
+            out.append(st)
+            continue
+        g = med.get((st.get("label"), st["symbol"], int(st["t"] // (7 * 86400))))
+        if g is None:
+            counts["no_bars"] += 1
+            continue
+        if abs(g) > max_gap * st["entry"]:
+            counts["gap_too_big"] += 1
+            continue
+        m = dict(st)
+        for f in ("entry", "sl", "tp1", "tp2", "tp3"):
+            if m.get(f):
+                m[f] = m[f] - g
+        m["price_gap"] = g
+        counts["shifted"] += 1
+        out.append(m)
+    return out, counts
 
 
 def recorded_tp1(snapshot: Path) -> dict[str, int]:

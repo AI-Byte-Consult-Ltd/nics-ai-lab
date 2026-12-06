@@ -254,6 +254,12 @@ def main() -> None:
             for f in older.glob("own_trades_*.csv"):
                 if not (snap / f.name).exists():
                     shutil.copy2(f, snap / f.name)
+        # broker reports imported by scripts/import_broker_report.py (kept outside snapshots, never deleted)
+        for inbox in (ROOT / "data" / "own_trades", base / "own_trades"):
+            for f in sorted(inbox.glob("own_trades_*.csv")):
+                shutil.copy2(f, snap / f.name)
+            if (inbox / "provenance.json").exists():
+                shutil.copy2(inbox / "provenance.json", snap / f"own_trades_provenance_{inbox.parent.name}.json")
         if args.mt5_label:
             try:
                 run([py, "scripts/fetch_mt5_history.py", "--snapshot", str(snap), "--label", args.mt5_label], log)
