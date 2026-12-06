@@ -275,6 +275,10 @@ def build_samples(cfg, snapshot: Path, use_public: bool, label_setups: bool = Tr
     broker = {s.symbol: (k, s) for k, s in enumerate(series) if not s.public and s.interval == sig_iv}
     room = {sym: market.day_range_used(s) for sym, (_, s) in broker.items()}
     setups, skipped = market.load_setups(snapshot, set(broker))
+    setups, rb = market.rebase_foreign(setups, {sym: s for sym, (_, s) in broker.items()})
+    for why, n in rb.items():
+        if why != "shifted" and n:
+            skipped[f"own_trade:{why}"] = skipped.get(f"own_trade:{why}", 0) + n
     mcfg = cfg.get("methods") or {}
     if mcfg.get("enabled", True):
         gen = methodologies.generate(series, set(mcfg.get("intervals", ["1h", "4h"])), market.WARMUP,

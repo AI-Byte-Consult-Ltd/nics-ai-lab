@@ -87,6 +87,13 @@ def make_snapshot(d: Path, bars: int = 3000) -> None:
         for k in range(40):
             ts, c = m15["EUR/USD"][rnd.randint(200, bars - 300)]
             w.writerow(["prop", k, "EURUSD.r", "SHORT", ts, c, c * 1.003, c * 0.995])
+    with open(d / "own_trades_report.csv", "w", newline="") as f:  # another broker's report, prices +5 $
+        w = csv.writer(f)
+        w.writerow(["label", "position_id", "symbol", "direction", "open_time", "open_price", "stop_loss",
+                    "take_profit", "price_basis"])
+        for k in range(30):
+            ts, c = m15["XAU/USD"][rnd.randint(200, bars - 300)]
+            w.writerow(["report", k, "xauusd", "LONG", ts, c + 5, c + 5 - 6, c + 5 + 9, "foreign"])
     (d / "manifest.json").write_text(json.dumps({"dataset_id": "synthetic"}))
 
 
