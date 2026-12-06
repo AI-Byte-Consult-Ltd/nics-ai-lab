@@ -89,8 +89,8 @@ def lock_is_live(lock: Path) -> bool:
 
 def run(cmd: list[str], log) -> str:
     log(f"$ {' '.join(cmd)}")
-    p = subprocess.run(cmd, capture_output=True, text=True, env=os.environ, cwd=ROOT)
-    tail = (p.stdout + p.stderr)[-4000:]
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=os.environ, cwd=ROOT)
+    tail = ((p.stdout or "") + (p.stderr or ""))[-4000:]
     if p.returncode != 0:
         raise RuntimeError(f"command failed ({p.returncode}): {' '.join(cmd)}\n{tail}")
     return p.stdout
@@ -528,10 +528,10 @@ def main() -> None:
                 cmd = [py, "scripts/candle_trader.py", "train", "--config", args.config, "--snapshot", str(snap),
                        "--experiment-id", f"self-{stamp}-candles"]
                 log(f"$ {' '.join(cmd)}")
-                done = subprocess.run(cmd, capture_output=True, text=True, env=os.environ, cwd=ROOT,
+                done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=os.environ, cwd=ROOT,
                                       timeout=float(ctc.get("night_timeout_hours", 3)) * 3600)
                 if done.returncode != 0:
-                    raise RuntimeError((done.stdout + done.stderr)[-1500:])
+                    raise RuntimeError(((done.stdout or "") + (done.stderr or ""))[-1500:])
                 last = json.loads(candle_file.read_text(encoding="utf-8"))
                 test = (last.get("trader") or {}).get("test") or {}
                 report["candle_trader"] = {
