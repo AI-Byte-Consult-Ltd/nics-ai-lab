@@ -55,6 +55,27 @@ def check_import() -> None:
         assert "1" not in json.dumps(prov["imports"][0]["account_terms"])  # no account number written
 
 
+def check_russian_mt5() -> None:
+    import openpyxl
+    with tempfile.TemporaryDirectory() as tmp:
+        wb = openpyxl.Workbook(); ws = wb.active
+        for r in (["Отчет торговой истории"], ["Имя:", "X"], ["Торговый счет:", "1 (EUR, Broker-Live, real, Hedge)"],
+                  ["Компания:", "Broker Ltd"], ["Дата:", "2026.12.08 16:47"], ["Позиции"],
+                  ["Время", "Позиция", "Символ", "Тип", "Объем", "Цена", "S / L", "T / P", "Время", "Цена", "Комиссия", "Своп", "Прибыль"],
+                  ["2026.11.05 20:41:30", 7, "BTCUSD", "sell", "0.01", 76109.08, 76200.0, 75546.47, "2026.11.05 20:51:08", 76101.3, 0, 0, 0.07],
+                  ["Ордера"], ["Время открытия", "Ордер", "Символ", "Тип", "Объем", "Цена", "S / L", "T / P", "Время", "Состояние", "Комментарий"],
+                  ["2026.11.05 20:41:30", 7, "BTCUSD", "sell", "0.01", 76109.08, 76851.33, 75546.47, "2026.11.05 20:41:30", "filled", ""],
+                  ["Сделки"]):
+            ws.append(r)
+        rep = Path(tmp) / "ReportHistory.xlsx"; wb.save(rep)
+        out = Path(tmp) / "own"
+        subprocess.run([sys.executable, str(ROOT / "scripts/import_broker_report.py"), "--report", str(rep),
+                        "--label", "ru", "--out", str(out)], check=True)
+        rows = list(csv.DictReader(open(out / "own_trades_ru.csv")))
+        assert len(rows) == 1 and rows[0]["stop_loss"] == "76851.33", rows  # SL from the opening order
+        assert json.loads((out / "provenance.json").read_text())["ru"]["imports"][0]["broker"] == "Broker Ltd"
+
+
 def check_symbols() -> None:
     known = {"US500", "BTC/USD", "ETH/USD", "US2000.r", "FRA40.r", "NVIDIA", "SPCX", "USOUSD", "GER40", "US100",
              "CAD/JPY", "XAU/USD"}
@@ -104,6 +125,7 @@ def check_rebase_and_duplicates() -> None:
 
 def main() -> None:
     check_import()
+    check_russian_mt5()
     check_symbols()
     check_rebase_and_duplicates()
     print("BROKER REPORT TESTS PASSED")

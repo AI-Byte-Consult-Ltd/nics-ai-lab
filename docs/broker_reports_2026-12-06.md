@@ -58,3 +58,15 @@ The prop "Trade Account Report" of 18.11 had no closed positions (one open posit
 and present in the history report). How many become labelled training setups is known only after
 the first night run on the laptop (skip counts per reason are in the training manifest): trades on
 instruments or dates without our candles are skipped.
+
+## Added on 09.12.2026
+
+| label | report | period (open, UTC) | closed positions | with SL and TP |
+|---|---|---|---|---|
+| vantage-real | MT5 history, our Vantage real account (manual) | 21.09-02.10.2026 | 117 | 91 |
+| elena-ea | MT5 history (Russian terminal), algo account | 08.05-25.11.2026 | 6604 | 379 |
+| akylinch | MT5 history (Russian terminal), algo account | 05.11-08.12.2026 | 1416 | 560 |
+
+`akylinch` replaces `akylinch-ea` (an export of the EA event log of 07.12: requested prices, no
+real fills); that file is now empty. Most EA trades executed our scanner signals and are dropped
+as duplicates of those ideas.

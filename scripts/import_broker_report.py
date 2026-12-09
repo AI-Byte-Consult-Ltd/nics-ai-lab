@@ -7,7 +7,7 @@ someone shared with us as a report. Same columns as scripts/fetch_mt5_history.py
   server_utc   hours the report's server clock was ahead of UTC (times below are UTC)
 
 Accepted reports:
-  MT5 "Trade History Report" (.xlsx, History tab -> Report -> Open XML): Positions; SL/TP are
+  MT5 "Trade History Report" / "Отчет торговой истории" (.xlsx, English or Russian terminal; History tab -> Report -> Open XML): Positions; SL/TP are
       taken from the order that opened the position (the Positions table shows the LAST SL/TP,
       often moved to breakeven), else from the Positions table.
   MT5 "Trade Account Report" (.xlsx, Trade tab): only open positions and pending orders, so
@@ -81,6 +81,9 @@ def level(x) -> float | str:
     return v if v else ""  # 0 / empty = no level
 
 
+HISTORY_TITLES = ("Trade History Report", "Отчет торговой истории", "Отчёт торговой истории")
+
+
 def read_mt5_xlsx(path: Path) -> tuple[list[dict], dict]:
     import openpyxl
     ws = openpyxl.load_workbook(path, read_only=True, data_only=True).active
@@ -88,29 +91,28 @@ def read_mt5_xlsx(path: Path) -> tuple[list[dict], dict]:
     title = str(rows[0][0] or "") if rows else ""
     info = {"report": title}
     for r in rows[:6]:
-        if r and r[0] == "Account:":
+        if r and r[0] in ("Account:", "Торговый счет:"):
             m = re.search(r"\((.*)\)", str(r[3] if len(r) > 3 and r[3] else next((c for c in r[1:] if c), "")))
             info["account_terms"] = m.group(1) if m else ""
-        if r and r[0] == "Company:":
+        if r and r[0] in ("Company:", "Компания:"):
             info["broker"] = next((c for c in r[1:] if c), "")
-    if title != "Trade History Report":
+    if title not in HISTORY_TITLES:
         return [], info
 
-    def section(name):
+    def section(*names):
         for i, r in enumerate(rows):
-            if r and r[0] == name:
+            if r and r[0] in names:
                 return i
         return None
 
-    p0, o0, d0 = section("Positions"), section("Orders"), section("Deals")
+    p0, o0, d0 = section("Positions", "Позиции"), section("Orders", "Ордера"), section("Deals", "Сделки")
     order_sltp = {}
     if o0 is not None:
-        hdr = rows[o0 + 1]
         for r in rows[o0 + 2:(d0 or len(rows))]:
             if not r or not isinstance(r[1], (int, float)):
                 continue
-            rec = dict(zip(hdr, r))
-            if "filled" in str(rec.get("State") or "").lower():
+            state = str(r[9] if len(r) > 9 else "").lower()  # column "State" / "Состояние"
+            if "filled" in state or "исполн" in state:
                 order_sltp[int(r[1])] = (level(r[6]), level(r[7]))
     out = []
     for r in rows[p0 + 2:(o0 or len(rows))]:

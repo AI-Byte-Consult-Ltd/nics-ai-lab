@@ -14,6 +14,12 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.35.2] - 2026-12-09
+
+### Fixed
+- `import_broker_report.py` read nothing from an MT5 history report saved by a Russian-language
+  terminal ("Отчет торговой истории": Позиции / Ордера / Сделки). Both languages are read now.
+
 ## [0.35.1] - 2026-12-07
 
 ### Fixed
