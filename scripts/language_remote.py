@@ -78,7 +78,9 @@ def start(minutes: int, root: Path = ROOT) -> None:
     if sys.platform == "win32":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     (root / "logs").mkdir(exist_ok=True)
-    out = open(root / "logs" / "language_remote.txt", "ab")
+    # its own file: the 2-minute task already writes logs\language_remote.txt and Windows
+    # refuses a second handle on it (PermissionError, the run never started: 22.11, 30.12)
+    out = open(root / "logs" / "language_remote_run.txt", "ab")
     subprocess.Popen([sys.executable, str(root / "scripts" / "language_auto.py"), "--max-minutes", str(minutes), "--gentle"],
                      cwd=root, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                      creationflags=flags, close_fds=True)

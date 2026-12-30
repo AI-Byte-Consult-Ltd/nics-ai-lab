@@ -14,6 +14,12 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.36.1] - 2026-12-30
+
+- A remotely requested NICS Language run never started on Windows: `language_remote.py` opened
+  `logs\language_remote.txt` for the child's output while the 2-minute task already held it
+  (PermissionError, seen 22.11 and 30.12). The run now writes `logs\language_remote_run.txt`.
+
 ## [0.36.0] - 2026-12-30
 
 NICS Language task "card": the "why" and "risk" lines of the Telegram signal card, so our own
