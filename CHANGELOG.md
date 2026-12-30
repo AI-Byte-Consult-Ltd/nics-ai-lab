@@ -14,6 +14,26 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.36.0] - 2026-12-30
+
+NICS Language task "card": the "why" and "risk" lines of the Telegram signal card, so our own
+model can replace the third-party model there (Alexander 30.12.2026: needed at once).
+
+- `src/nics/text/card.py`: our own phrase bank (ru, en, es), closed-vocabulary facts from the
+  scanner's fields (`facts_from_signal`), the template answer and `check()`: every line must be,
+  word for word, one of our sentences for a statement that is TRUE for the signal, two reasons
+  (the first about the setup), the expected number of risks, no digits. A failed card is shown
+  with the template lines.
+- `scripts/language_card_tune.py`: focused run in its own slot `experiments/text/nics-text-micro-card/`,
+  started from the main model's newest weights (main experiment untouched), batches half card
+  records, half replay of the main tokens; code check every 300 steps; a release folder
+  `releases/language/nics-text-micro-card-step-XXXXXX/` when 90 % or more pass; report to the
+  dashboard as model `nics-language-card`.
+- `language_auto.py` gives the card run nearly all of a run (at most 240 min) until the first
+  card release exists, then the main plan continues. Card records also join the main token mix
+  (`make_language_examples.py`, 30 000 records); a changed `card.py` rebuilds the tokens.
+- `scripts/eval_card.py`; the night report adds the card check.
+
 ## [0.35.2] - 2026-12-09
 
 ### Fixed

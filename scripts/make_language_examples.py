@@ -7,6 +7,7 @@ seeds; the files are read by scripts/encode_corpus.py.
 
   data/processed/language/tasks/journal/train.jsonl   one record per line (a JSON string)
   data/processed/language/tasks/journal/val.jsonl
+  data/processed/language/tasks/card/{train,val}.jsonl   signal card lines (src/nics/text/card.py)
 
 Usage:
   python scripts/make_language_examples.py --train 45000 --val 2000
@@ -23,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from nics.text import examples  # noqa: E402
+from nics.text import card, examples  # noqa: E402
 
 OUT = ROOT / "data" / "processed" / "language" / "tasks"
 TASK_FILES = ROOT / "data_registry" / "language_tasks"
@@ -65,6 +66,8 @@ def main() -> None:
     parser.add_argument("--train", type=int, default=45000)
     parser.add_argument("--val", type=int, default=2000)
     parser.add_argument("--out", default=str(OUT))
+    parser.add_argument("--card-train", type=int, default=30000, help="signal card records (task card)")
+    parser.add_argument("--card-val", type=int, default=1000)
     parser.add_argument("--repeat", type=int, default=200, help="copies of each hand-written product example")
     args = parser.parse_args()
 
@@ -75,6 +78,13 @@ def main() -> None:
             for rec in itertools.islice(examples.stream(seed), count):
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         print(f"journal {name}: {count} records -> {folder / (name + '.jsonl')}")
+    folder = Path(args.out) / "card"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, count, seed in (("train", args.card_train, 20261230), ("val", args.card_val, 20261231)):
+        with open(folder / f"{name}.jsonl", "w", encoding="utf-8") as f:
+            for rec in itertools.islice(card.stream(seed), count):
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"card {name}: {count} records -> {folder / (name + '.jsonl')}")
     for path in sorted(TASK_FILES.glob("*.jsonl")) if TASK_FILES.is_dir() else []:
         n_train, n_val = ready_task(path, Path(args.out), args.repeat)
         print(f"{path.stem}: {n_train} train records ({args.repeat} copies each), {n_val} held out for validation")
