@@ -30,3 +30,6 @@ experiments/vision/nics-vision-geo-*/
 # Research outputs (replay edge search, dip-buying check) are rebuilt by the scripts
 experiments/research/
 releases/
+
+# NICS Language signal card slot: weights stay on the laptop
+experiments/text/nics-text-micro-card/
