@@ -5,9 +5,12 @@ changed here. This run starts from the main model's newest weights (or continues
 last checkpoint) and trains on a mix of
   * our own signal card records (src/nics/text/card.py), generated in memory, and
   * windows of the main training tokens (replay), so general language is not forgotten.
-After the run the code check of eval_card.py is applied; a release folder
-releases/language/nics-text-micro-card-step-XXXXXX/ is written when at least --release-at
-percent of the answers pass. Training happens only in the lab, like every NICS model.
+During the run a quick code check (eval_card.py, --samples answers) shows the progress. At the
+end the exam decides: --exam-samples answers with greedy decoding, exactly as the server writes
+the card. A release folder releases/language/nics-text-micro-card-step-XXXXXX/ is written only
+when at least --release-at percent pass AND the exam is better than the newest card release
+(Alexander 31.12.2026: a new version goes live only if it passed the exam better than the
+previous one). Training happens only in the lab, like every NICS model.
 
   python scripts/language_card_tune.py --max-minutes 90
 """
@@ -24,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from safetensors.torch import load_file
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -72,6 +76,34 @@ def build_model(cfg, vocab: int) -> NicsTextModel:
                                         pos_encoding=m.get("pos_encoding", "learned")))
 
 
+def newest_card_release() -> Path | None:
+    folder = ROOT / "releases" / "language"
+    found = sorted(folder.glob(f"{MODEL_ID}-step-*/model.safetensors")) if folder.is_dir() else []
+    return found[-1].parent if found else None
+
+
+def exam(model, tok, samples: int) -> dict:
+    """The exam: greedy decoding like the server (n8n [76]), a fixed set of fact combinations."""
+    return evaluate(model, tok, samples, seed=29, temperature=0.0)
+
+
+def release_exam(release: Path, cfg, tok, samples: int) -> dict:
+    """Exam of an earlier release, kept next to it (exam-N.json) so it is computed once."""
+    cached = release / f"exam-{samples}.json"
+    if cached.exists():
+        return json.loads(cached.read_text(encoding="utf-8"))
+    model = build_model(cfg, tok.vocab_size)
+    model.load_state_dict(load_file(str(release / "model.safetensors")))
+    model.eval()
+    result = exam(model, tok, samples)
+    cached.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    return result
+
+
+def better(new: dict, old: dict | None) -> bool:
+    return old is None or new["passed"] > old["passed"]
+
+
 def latest_checkpoint(exp: Path) -> Path | None:
     saved = sorted((exp / "checkpoints").glob("step-*/trainer-state.pt"))
     return saved[-1] if saved else None
@@ -81,7 +113,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/text/micro.yaml")
     parser.add_argument("--max-minutes", type=float, default=90.0)
-    parser.add_argument("--max-steps", type=int, default=4000, help="total steps of this slot")
+    parser.add_argument("--max-steps", type=int, default=1_000_000, help="total steps of this slot (time decides)")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--block", type=int, default=256)
@@ -90,6 +122,7 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=300)
     parser.add_argument("--samples", type=int, default=60)
     parser.add_argument("--release-at", type=float, default=90.0)
+    parser.add_argument("--exam-samples", type=int, default=300, help="answers in the final exam")
     parser.add_argument("--no-push", action="store_true")
     args = parser.parse_args()
 
@@ -159,12 +192,20 @@ def main() -> None:
     save_trainer_state(exp / "checkpoints" / f"step-{step:06d}" / "trainer-state.pt", model, optimizer, step,
                        float("inf"), dict(cfg))
     model.eval()
-    result = evaluate(model, tok, args.samples)
+    result = exam(model, tok, args.exam_samples)
+    previous = newest_card_release()
+    baseline = release_exam(previous, cfg, tok, args.exam_samples) if previous else None
     report = {"model_name": MODEL_ID, "experiment_id": exp.name, "step": step,
               "card_check": {k: result[k] for k in ("samples", "passed", "pass_percent", "by_language")},
+              "previous_release": previous.name if previous else None,
+              "previous_exam": {k: baseline[k] for k in ("samples", "passed", "pass_percent")} if baseline else None,
               "example": result.get("example"), "failures": result.get("failures", [])[:2],
               "reported_at": datetime.now(timezone.utc).isoformat()}
-    if result["pass_percent"] >= args.release_at:
+    print(f"exam at step {step}: {result['passed']}/{result['samples']}"
+          + (f", previous release {baseline['passed']}/{baseline['samples']}" if baseline else ""), flush=True)
+    telemetry.emit("card_exam", step=step, passed=result["passed"], samples=result["samples"],
+                   previous=baseline["passed"] if baseline else None)
+    if result["pass_percent"] >= args.release_at and better(result, baseline):
         out = ROOT / "releases" / "language" / f"{MODEL_ID}-step-{step:06d}"
         if out.exists():
             shutil.rmtree(out)
@@ -179,7 +220,13 @@ def main() -> None:
             "pretrained_weights_used": None,
             "source_of_truth": "nics-ai-lab; do not train this release further elsewhere",
         })
+        (out / f"exam-{args.exam_samples}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False),
+                                                            encoding="utf-8")
         report["release"] = out.name
+    else:
+        report["release"] = None
+        print("no new release: the exam is not better than the previous release" if baseline
+              else f"no release: below {args.release_at} %", flush=True)
     (ROOT / "logs").mkdir(exist_ok=True)
     (ROOT / "logs" / "language_card_last.json").write_text(json.dumps(report, indent=2, ensure_ascii=False),
                                                            encoding="utf-8")

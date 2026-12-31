@@ -1,7 +1,9 @@
 """NICS Language task "card" (signal card lines): phrase bank, code check, facts mapping."""
+import json
 import random
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -76,4 +78,16 @@ def test_card_task_takes_the_run_until_a_card_release_exists(tmp_path, monkeypat
     release = tmp_path / "releases" / "language" / "nics-text-micro-card-step-000900"
     release.mkdir(parents=True)
     (release / "model.safetensors").write_bytes(b"x")
-    assert language_auto.card_first_minutes(90) == 0
+    assert language_auto.card_first_minutes(90) == 75   # released, no card run on record: the weekly run is due
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "language_card_last.json").write_text(
+        json.dumps({"reported_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+    assert language_auto.card_first_minutes(90) == 0    # ran today: next week
+
+
+def test_facts_daily_trend_from_mtf_shadow():
+    # same rule as the server engine (n8n [76]): no d1w1 tag, the daily trend only gives a counter-trend risk
+    against = card.facts_from_signal({"direction": "LONG", "mtfShadow": {"d1": "DOWN", "alignment": "AGAINST"}})
+    assert against["d1"] == "against"
+    with_it = card.facts_from_signal({"direction": "LONG", "mtfShadow": {"d1": "UP", "alignment": "ALIGNED"}})
+    assert with_it["d1"] == "flat" and "why_d1" not in card.why_keys(with_it)
