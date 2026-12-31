@@ -409,6 +409,11 @@ def facts_from_signal(signal: dict, calendar_events: int = 0) -> dict[str, str]:
     d1w1 = signal.get("d1w1") or {}
     alignment = str(d1w1.get("alignment") or "").upper()
     d1 = {"WITH": "with", "ALIGNED": "with", "AGAINST": "against"}.get(alignment, "flat")
+    if not signal.get("d1w1"):
+        # [01 CORE] signals carry no d1w1 tag when the card is written: the daily trend of mtfShadow may
+        # only claim a counter-trend risk ("with the trend" would also claim the weekly trend).
+        daily = str((signal.get("mtfShadow") or {}).get("d1") or "").upper()
+        d1 = "against" if daily in ("UP", "DOWN") and (daily == "UP") != (direction == "long") else "flat"
     level = "near" if d1w1.get("intoLevel") else "clear"
     stage = {"EARLY": "early", "LATE": "late"}.get(str(signal.get("entryStage") or "").upper(), "mid")
     event = "yes" if calendar_events > 0 else "no"

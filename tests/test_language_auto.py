@@ -152,3 +152,23 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_card_run_first_until_release_then_weekly(monkeypatch):
+    released = {"yes": False}
+    monkeypatch.setattr(language_auto, "card_released", lambda: released["yes"])
+    monkeypatch.setattr(language_auto, "days_since_card_run", lambda: 0.5)
+    assert language_auto.card_first_minutes(300) == 240      # no release yet: nearly the whole night
+    released["yes"] = True
+    assert language_auto.card_first_minutes(300) == 0        # released, last run half a day ago
+    monkeypatch.setattr(language_auto, "days_since_card_run", lambda: 7.5)
+    assert language_auto.card_first_minutes(300) == language_auto.CARD_WEEKLY_MINUTES
+    assert language_auto.card_first_minutes(60) == 45        # the main model keeps its minimum
+    assert language_auto.card_first_minutes(20) == 0
+
+
+def test_card_release_only_when_the_exam_is_better():
+    import language_card_tune as tune
+    assert tune.better({"passed": 290}, None)
+    assert tune.better({"passed": 291}, {"passed": 290})
+    assert not tune.better({"passed": 290}, {"passed": 290})

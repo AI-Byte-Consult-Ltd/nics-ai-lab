@@ -14,6 +14,21 @@ All notable changes to this repository are documented here. Format follows
 Every merged change bumps [`VERSION`](VERSION) and gets an entry here --
 no silent, unversioned changes.
 
+## [0.37.0] - 2026-12-31
+
+Signal cards after the first release (Alexander 31.12.2026: tune the cards once a week, a bigger
+exam, a new version only if it passes the exam better than the previous one).
+
+- `scripts/language_auto.py`: once a card release exists, the card task gets one run a week
+  (90 min, at most what leaves the main model its minimum); the other nights go to the main model.
+- `scripts/language_card_tune.py`: the final exam is 300 answers with greedy decoding, the way the
+  server writes the card (n8n [76]); the quick 60-answer check stays for progress. A release is
+  written only when the exam passes `--release-at` AND beats the newest card release's exam (its
+  result is kept as `exam-300.json` next to it). The slot has no step limit, time decides.
+- `src/nics/text/card.py` `facts_from_signal`: [01 CORE] signals carry no `d1w1` tag when the card
+  is written; the daily trend of `mtfShadow` now gives the counter-trend risk (never a "with the
+  trend" reason, which would also claim the weekly trend). Same rule as the server engine.
+
 ## [0.36.1] - 2026-12-30
 
 - A remotely requested NICS Language run never started on Windows: `language_remote.py` opened

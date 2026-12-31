@@ -125,12 +125,31 @@ def card_released() -> bool:
     return folder.is_dir() and any(folder.glob("nics-text-micro-card-step-*/model.safetensors"))
 
 
+CARD_WEEKLY_DAYS = 7
+CARD_WEEKLY_MINUTES = 90.0
+
+
+def days_since_card_run() -> float | None:
+    last = ROOT / "logs" / "language_card_last.json"
+    try:
+        at = datetime.fromisoformat(json.loads(last.read_text(encoding="utf-8"))["reported_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return (datetime.now(timezone.utc) - at).total_seconds() / 86400
+
+
 def card_first_minutes(left: float) -> float:
     """Minutes of this run for the signal card task: nearly all of it until a card release
-    exists (Alexander 30.12.2026: the cards are needed at once), none afterwards."""
-    if card_released() or left < MIN_TRAIN_MINUTES + 10:
+    exists (Alexander 30.12.2026: the cards are needed at once); afterwards one run a week
+    (Alexander 31.12.2026), whose release counts only if it beats the previous one's exam."""
+    if left < MIN_TRAIN_MINUTES + 10:
         return 0.0
-    return max(0.0, min(left - 10, 240.0))
+    if not card_released():
+        return max(0.0, min(left - 10, 240.0))
+    days = days_since_card_run()
+    if days is not None and days < CARD_WEEKLY_DAYS:
+        return 0.0
+    return max(0.0, min(left - MIN_TRAIN_MINUTES, CARD_WEEKLY_MINUTES))
 
 
 def prepare(cfg, push_report: bool) -> None:
@@ -198,7 +217,7 @@ def main() -> None:
         cfg = load_config(str(ROOT / args.config))
         card_minutes = card_first_minutes((deadline - time.time()) / 60)
         if card_minutes:
-            # the signal card task comes first until its first release passes the check
+            # the signal card task: first until its first release passes, then once a week
             log(f"signal card task: focused run for {card_minutes:.0f} min")
             cmd = [sys.executable, str(ROOT / "scripts" / "language_card_tune.py"), "--config", args.config,
                    "--max-minutes", str(card_minutes)]
